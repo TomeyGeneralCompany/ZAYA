@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import sqlite3
 from typing import Any
 
@@ -144,6 +145,67 @@ CREATE INDEX IF NOT EXISTS idx_trading_orders_created ON trading_orders(created_
 CREATE INDEX IF NOT EXISTS idx_trading_orders_symbol ON trading_orders(symbol);
 CREATE INDEX IF NOT EXISTS idx_trading_closed_mode ON trading_closed_trades(mode, closed_at);
 CREATE INDEX IF NOT EXISTS idx_trading_closed_setup ON trading_closed_trades(setup_tag, session_bucket);
+
+CREATE TABLE IF NOT EXISTS trading_sprinter_sessions (
+    session_date          TEXT NOT NULL,
+    mode                  TEXT NOT NULL,
+    starting_equity       REAL NOT NULL DEFAULT 1.0,
+    realized_pl           REAL NOT NULL DEFAULT 0.0,
+    sprinter_symbols_json TEXT NOT NULL DEFAULT '[]',
+    locked                INTEGER NOT NULL DEFAULT 0,
+    locked_reason         TEXT NOT NULL DEFAULT '',
+    locked_at             TEXT NOT NULL DEFAULT '',
+    updated_at            TEXT NOT NULL,
+    PRIMARY KEY (session_date, mode)
+);
+
+CREATE TABLE IF NOT EXISTS trading_premarket_cache (
+    session_date     TEXT NOT NULL,
+    symbol           TEXT NOT NULL,
+    label            TEXT NOT NULL DEFAULT '',
+    price            REAL NOT NULL DEFAULT 0.0,
+    change_pct       REAL NOT NULL DEFAULT 0.0,
+    vol_accel        REAL NOT NULL DEFAULT 1.0,
+    spread_pct       REAL NOT NULL DEFAULT 0.05,
+    days_to_cover    REAL NOT NULL DEFAULT 0.0,
+    causal_bias      INTEGER NOT NULL DEFAULT 0,
+    catalyst_summary TEXT NOT NULL DEFAULT '',
+    rank_score       REAL NOT NULL DEFAULT 0.0,
+    source           TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (session_date, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS trading_causal_events (
+    event_key         TEXT PRIMARY KEY,
+    event_type        TEXT NOT NULL DEFAULT 'macro',
+    headline          TEXT NOT NULL,
+    source            TEXT NOT NULL DEFAULT '',
+    polarity          INTEGER NOT NULL DEFAULT 0,
+    urgency           TEXT NOT NULL DEFAULT 'intraday',
+    demographic_group TEXT NOT NULL DEFAULT '',
+    mechanism         TEXT NOT NULL DEFAULT '',
+    immediacy         TEXT NOT NULL DEFAULT 'intraday',
+    raw_json          TEXT NOT NULL DEFAULT '{}',
+    created_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trading_causal_edges (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key         TEXT NOT NULL,
+    demographic_y     TEXT NOT NULL DEFAULT '',
+    ticker_z          TEXT NOT NULL,
+    direction         INTEGER NOT NULL DEFAULT 1,
+    exposure_weight   REAL NOT NULL DEFAULT 1.0,
+    causal_bias_score INTEGER NOT NULL DEFAULT 0,
+    rationale         TEXT NOT NULL DEFAULT '',
+    expires_at        TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    UNIQUE(event_key, ticker_z)
+);
+
+CREATE INDEX IF NOT EXISTS idx_causal_edges_ticker ON trading_causal_edges(ticker_z, expires_at);
+
 """
 
 _WL_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -181,8 +243,8 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def connect() -> sqlite3.Connection:
-    conn = base_store.connect()
+def connect(db_path: str | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path) if db_path is not None else base_store.connect()
     conn.row_factory = sqlite3.Row
     ensure_tables(conn)
     return conn
@@ -1063,3 +1125,331 @@ def performance_summary(conn: sqlite3.Connection, *, mode: str | None = None) ->
         "avg_hold_minutes": avg_hold,
         "by_bucket": by_bucket[:10],
     }
+
+
+# =====================================================================
+# ISOLATED SINGLE-DAY INTRADAY SPRINTER SLEEVE ($1 -> $100)
+# =====================================================================
+
+def get_or_create_sprinter_session(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    starting_equity: float = 1.0,
+    target_usd: float | None = None,
+    session_date: str | None = None,
+) -> dict[str, Any]:
+    """Load or initialize today's isolated intraday sprinter sleeve."""
+    day = (session_date or _now()[:10]).strip()
+    row = conn.execute(
+        "SELECT * FROM trading_sprinter_sessions WHERE session_date = ? AND mode = ?",
+        (day, mode),
+    ).fetchone()
+    if not row:
+        ts = _now()
+        conn.execute(
+            """INSERT INTO trading_sprinter_sessions
+               (session_date, mode, starting_equity, realized_pl, sprinter_symbols_json,
+                locked, locked_reason, locked_at, updated_at)
+               VALUES (?, ?, ?, 0.0, '[]', 0, '', '', ?)""",
+            (day, mode, max(1.0, float(starting_equity or 1.0)), ts),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM trading_sprinter_sessions WHERE session_date = ? AND mode = ?",
+            (day, mode),
+        ).fetchone()
+    item = dict(row)
+    try:
+        item["sprinter_symbols"] = list(json.loads(item.get("sprinter_symbols_json") or "[]"))
+    except ValueError:
+        item["sprinter_symbols"] = []
+    return item
+
+
+def register_sprinter_symbol(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    symbol: str,
+    session_date: str | None = None,
+) -> list[str]:
+    sess = get_or_create_sprinter_session(conn, mode=mode, session_date=session_date)
+    sym = clean_symbol(symbol)
+    syms = list(sess["sprinter_symbols"])
+    if sym and sym not in syms:
+        syms.append(sym)
+    conn.execute(
+        "UPDATE trading_sprinter_sessions SET sprinter_symbols_json = ?, updated_at = ? WHERE session_date = ? AND mode = ?",
+        (json.dumps(syms), _now(), sess["session_date"], mode),
+    )
+    conn.commit()
+    return syms
+
+
+def unregister_sprinter_symbol(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    symbol: str,
+    session_date: str | None = None,
+) -> list[str]:
+    sess = get_or_create_sprinter_session(conn, mode=mode, session_date=session_date)
+    sym = clean_symbol(symbol)
+    syms = [s for s in sess["sprinter_symbols"] if s != sym]
+    conn.execute(
+        "UPDATE trading_sprinter_sessions SET sprinter_symbols_json = ?, updated_at = ? WHERE session_date = ? AND mode = ?",
+        (json.dumps(syms), _now(), sess["session_date"], mode),
+    )
+    conn.commit()
+    return syms
+
+
+def record_sprinter_realized_pl(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    delta_usd: float,
+    session_date: str | None = None,
+) -> dict[str, Any]:
+    sess = get_or_create_sprinter_session(conn, mode=mode, session_date=session_date)
+    new_pl = round(float(sess["realized_pl"] or 0.0) + float(delta_usd or 0.0), 4)
+    conn.execute(
+        "UPDATE trading_sprinter_sessions SET realized_pl = ?, updated_at = ? WHERE session_date = ? AND mode = ?",
+        (new_pl, _now(), sess["session_date"], mode),
+    )
+    conn.commit()
+    return get_or_create_sprinter_session(conn, mode=mode, session_date=sess["session_date"])
+
+
+def lock_sprinter_session(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    reason: str,
+    session_date: str | None = None,
+) -> dict[str, Any]:
+    sess = get_or_create_sprinter_session(conn, mode=mode, session_date=session_date)
+    ts = _now()
+    conn.execute(
+        """UPDATE trading_sprinter_sessions
+           SET locked = 1, locked_reason = ?, locked_at = ?, sprinter_symbols_json = '[]', updated_at = ?
+           WHERE session_date = ? AND mode = ?""",
+        (reason[:240], ts, ts, sess["session_date"], mode),
+    )
+    conn.commit()
+    return get_or_create_sprinter_session(conn, mode=mode, session_date=sess["session_date"])
+
+
+def is_sprinter_locked_today(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    session_date: str | None = None,
+) -> tuple[bool, str]:
+    day = (session_date or _now()[:10]).strip()
+    row = conn.execute(
+        "SELECT locked, locked_reason FROM trading_sprinter_sessions WHERE session_date = ? AND mode = ?",
+        (day, mode),
+    ).fetchone()
+    if row and int(row["locked"] or 0) == 1:
+        return True, str(row["locked_reason"] or "Sprinter session locked for today.")
+    return False, ""
+
+
+# =====================================================================
+# PRE-MARKET CATALYST CACHE (08:00-09:29 ET)
+# =====================================================================
+
+def save_premarket_cache(
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    *,
+    session_date: str | None = None,
+) -> int:
+    day = (session_date or _now()[:10]).strip()
+    ts = _now()
+    conn.execute("DELETE FROM trading_premarket_cache WHERE session_date = ?", (day,))
+    count = 0
+    for r in rows:
+        sym = clean_symbol(str(r.get("symbol") or ""))
+        if not sym:
+            continue
+        conn.execute(
+            """INSERT OR REPLACE INTO trading_premarket_cache
+               (session_date, symbol, label, price, change_pct, vol_accel, spread_pct,
+                days_to_cover, causal_bias, catalyst_summary, rank_score, source, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                day,
+                sym,
+                str(r.get("label") or "")[:120],
+                float(r.get("price") or 0.0),
+                float(r.get("change_pct") or 0.0),
+                float(r.get("vol_accel") or 1.0),
+                float(r.get("spread_pct") or 0.05),
+                float(r.get("days_to_cover") or 0.0),
+                int(r.get("causal_bias") or 0),
+                str(r.get("catalyst_summary") or "")[:300],
+                float(r.get("rank_score") or 0.0),
+                str(r.get("source") or "")[:60],
+                ts,
+            ),
+        )
+        count += 1
+    conn.commit()
+    return count
+
+
+def load_premarket_cache(
+    conn: sqlite3.Connection,
+    *,
+    session_date: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    day = (session_date or _now()[:10]).strip()
+    rows = conn.execute(
+        "SELECT * FROM trading_premarket_cache WHERE session_date = ? ORDER BY rank_score DESC LIMIT ?",
+        (day, max(1, min(50, int(limit)))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# =====================================================================
+# AUSTRIAN CAUSAL GRAPH PERSISTENCE (Event X -> Group Y -> Company Z)
+# =====================================================================
+
+def upsert_causal_event(conn: sqlite3.Connection, event: dict[str, Any]) -> None:
+    ts = _now()
+    conn.execute(
+        """INSERT INTO trading_causal_events
+           (event_key, event_type, headline, source, polarity, urgency,
+            demographic_group, mechanism, immediacy, raw_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(event_key) DO UPDATE SET
+             event_type = excluded.event_type,
+             headline = excluded.headline,
+             polarity = excluded.polarity,
+             urgency = excluded.urgency,
+             demographic_group = excluded.demographic_group,
+             mechanism = excluded.mechanism,
+             immediacy = excluded.immediacy,
+             raw_json = excluded.raw_json""",
+        (
+            str(event["event_key"]),
+            str(event.get("event_type") or "macro")[:40],
+            str(event.get("headline") or "")[:320],
+            str(event.get("source") or "")[:80],
+            int(event.get("polarity") or 0),
+            str(event.get("urgency") or "intraday")[:30],
+            str(event.get("demographic_group") or "")[:160],
+            str(event.get("mechanism") or "")[:320],
+            str(event.get("immediacy") or "intraday")[:30],
+            json.dumps(event.get("raw") or {}),
+            ts,
+        ),
+    )
+    conn.commit()
+
+
+def upsert_causal_edge(conn: sqlite3.Connection, edge: dict[str, Any]) -> None:
+    sym = clean_symbol(str(edge.get("ticker_z") or ""))
+    if not sym:
+        return
+    ts = _now()
+    conn.execute(
+        """INSERT INTO trading_causal_edges
+           (event_key, demographic_y, ticker_z, direction, exposure_weight,
+            causal_bias_score, rationale, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(event_key, ticker_z) DO UPDATE SET
+             demographic_y = excluded.demographic_y,
+             direction = excluded.direction,
+             exposure_weight = excluded.exposure_weight,
+             causal_bias_score = excluded.causal_bias_score,
+             rationale = excluded.rationale,
+             expires_at = excluded.expires_at""",
+        (
+            str(edge["event_key"]),
+            str(edge.get("demographic_y") or "")[:160],
+            sym,
+            1 if int(edge.get("direction") or 1) >= 0 else -1,
+            float(edge.get("exposure_weight") or 1.0),
+            max(-100, min(100, int(edge.get("causal_bias_score") or 0))),
+            str(edge.get("rationale") or "")[:320],
+            str(edge.get("expires_at") or ""),
+            ts,
+        ),
+    )
+    conn.commit()
+
+
+def query_causal_edges_for_symbol(
+    conn: sqlite3.Connection,
+    symbol: str,
+    *,
+    now_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    sym = clean_symbol(symbol)
+    if not sym:
+        return []
+    now_s = now_iso or _now()
+    rows = conn.execute(
+        """SELECT e.*, ev.event_type, ev.headline, ev.source, ev.mechanism, ev.immediacy
+           FROM trading_causal_edges e
+           LEFT JOIN trading_causal_events ev ON ev.event_key = e.event_key
+           WHERE e.ticker_z = ? AND (e.expires_at = '' OR e.expires_at >= ?)
+           ORDER BY ABS(e.causal_bias_score) DESC, e.created_at DESC
+           LIMIT 12""",
+        (sym, now_s),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_active_causal_events(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 25,
+    now_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    now_s = now_iso or _now()
+    rows = conn.execute(
+        """SELECT ev.*, COUNT(e.id) AS edge_count,
+                  GROUP_CONCAT(e.ticker_z || ':' || e.causal_bias_score, ', ') AS exposed_tickers
+           FROM trading_causal_events ev
+           LEFT JOIN trading_causal_edges e
+             ON e.event_key = ev.event_key AND (e.expires_at = '' OR e.expires_at >= ?)
+           GROUP BY ev.event_key
+           ORDER BY ev.created_at DESC
+           LIMIT ?""",
+        (now_s, max(1, min(100, int(limit)))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_top_causal_biases(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 20,
+    now_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    now_s = now_iso or _now()
+    rows = conn.execute(
+        """SELECT ticker_z AS symbol,
+                  MAX(demographic_y) AS demographic_y,
+                  SUM(causal_bias_score) AS raw_score,
+                  COUNT(*) AS event_count,
+                  MAX(rationale) AS top_rationale
+           FROM trading_causal_edges
+           WHERE expires_at = '' OR expires_at >= ?
+           GROUP BY ticker_z
+           ORDER BY ABS(SUM(causal_bias_score)) DESC
+           LIMIT ?""",
+        (now_s, max(1, min(50, int(limit)))),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["causal_bias_score"] = max(-100, min(100, int(item.get("raw_score") or 0)))
+        out.append(item)
+    return out

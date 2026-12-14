@@ -18,7 +18,7 @@ from typing import Any
 
 from flask import Blueprint, Response, jsonify, request
 
-from trading import backtester, broker, engine, store as trading_store
+from trading import backtester, broker, engine, intelligence, market_data, screener, store as trading_store
 from webui.theme import EL_GRANDE_CSS, shell_close, shell_open
 
 _DESK_DIR = Path(__file__).resolve().parents[2] / "integrations" / "all_by_devoll"
@@ -53,6 +53,11 @@ _TRADING_KEYS = (
     "TRADING_MAX_SPREAD_PCT",
     "TRADING_TIME_STOP_MINUTES",
     "TRADING_ROTATE_ENABLED",
+    "TRADING_SPRINTER_MODE",
+    "TRADING_SPRINTER_START_USD",
+    "TRADING_USE_WEBSOCKET",
+    "TRADING_PREMARKET_SCAN",
+    "TRADING_USE_CAUSAL_GRAPH",
     "TRADING_USE_BRACKET_ORDERS",
     "TRADING_RESPECT_SETTLED_CASH",
     "TRADING_SMALL_CAP_FOCUS",
@@ -200,11 +205,24 @@ def _render_trading_page() -> str:
         macro_state = trading_store.load_macro_state(conn)
         pos_contexts = trading_store.list_position_contexts(conn)
         perf_summary = trading_store.performance_summary(conn, mode=mode)
+        sprinter_sess = (
+            trading_store.get_or_create_sprinter_session(
+                conn,
+                mode=mode,
+                starting_equity=rules["sprinter_start_usd"],
+                target_usd=rules["daily_target_usd"],
+            )
+            if rules.get("sprinter_mode")
+            else None
+        )
+        ws_state = market_data.stream_status()
+        premarket_leaders = trading_store.load_premarket_cache(conn, limit=10)
+        causal_top = trading_store.list_top_causal_biases(conn, limit=10)
         closed_trades = trading_store.list_closed_trades(conn, mode=mode, limit=20)
     finally:
         conn.close()
 
-    next_order_usd = engine.compute_order_notional(acct, rules)
+    next_order_usd = engine.compute_order_notional(acct, rules, sprinter_session=sprinter_sess)
     long_cnt = sum(1 for p in positions if str(p.get("side") or "long").lower() != "short")
     short_cnt = sum(1 for p in positions if str(p.get("side") or "long").lower() == "short")
 
@@ -476,6 +494,46 @@ def _render_trading_page() -> str:
     if not sec_rows:
         sec_rows = "<tr><td colspan='5' class='muted'>No SEC EDGAR 8-K filings loaded yet — click <strong>Scan Movers &amp; Signals Now</strong>.</td></tr>"
 
+    ws_badge = (
+        '<span style="padding:3px 9px;border-radius:6px;background:#0c7c59;color:#fff;font-weight:700;font-size:12px">Alpaca WebSocket v2 LIVE</span>'
+        if ws_state.get("connected")
+        else '<span style="padding:3px 9px;border-radius:6px;background:#1f3c42;color:#cfeef0;font-weight:700;font-size:12px">REST 3-Tier Fallback Active</span>'
+    )
+    if sprinter_sess:
+        sp_locked = bool(sprinter_sess.get("locked"))
+        sp_badge = (
+            f'<span style="padding:3px 9px;border-radius:6px;background:#b45309;color:#fff;font-weight:800;font-size:12px">SPRINTER LOCKED: {html.escape(str(sprinter_sess.get("locked_reason") or "Session Closed"))}</span>'
+            if sp_locked
+            else f'<span style="padding:3px 9px;border-radius:6px;background:#0c7c59;color:#fff;font-weight:800;font-size:12px">SPRINTER SLEEVE ACTIVE · Start ${float(sprinter_sess.get("starting_equity") or 1.0):,.2f} · Realized ${float(sprinter_sess.get("realized_pl") or 0.0):+,.2f}</span>'
+        )
+    else:
+        sp_badge = '<span style="padding:3px 9px;border-radius:6px;background:#263238;color:#dbe7ea;font-weight:600;font-size:12px">Standard Portfolio Mode (Enable Sprinter Mode in Settings for $1→$100 Isolated Sleeve)</span>'
+
+    if premarket_leaders:
+        pm_rows = "".join(
+            f"<tr><td><strong>{html.escape(str(r.get('symbol') or ''))}</strong></td>"
+            f"<td>${float(r.get('price') or 0.0):,.2f}</td>"
+            f"<td>{float(r.get('change_pct') or 0.0):+.2f}%</td>"
+            f"<td>{float(r.get('vol_accel') or 1.0):.2f}x</td>"
+            f"<td>{float(r.get('spread_pct') or 0.0):.2f}%</td>"
+            f"<td>{int(r.get('causal_bias') or 0):+d}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(r.get('catalyst_summary') or '')[:90])}</td></tr>"
+            for r in premarket_leaders
+        )
+    else:
+        pm_rows = '<tr><td colspan="7" class="muted">No pre-market catalyst scan cached today yet (auto-runs 08:00–09:29 ET or click Scan Pre-Market).</td></tr>'
+
+    if causal_top:
+        cg_rows = "".join(
+            f"<tr><td><strong>{html.escape(str(c.get('symbol') or ''))}</strong></td>"
+            f"<td style='font-weight:800;color:{'#7bf5c7' if int(c.get('causal_bias_score') or 0) >= 0 else '#ffb3bc'}'>{int(c.get('causal_bias_score') or 0):+d}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(c.get('demographic_y') or '')[:60])}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(c.get('top_rationale') or '')[:100])}</td></tr>"
+            for c in causal_top
+        )
+    else:
+        cg_rows = '<tr><td colspan="4" class="muted">No active Austrian causal edges yet. Click <strong>Refresh Causal Graph</strong> to map live macro, 8-K &amp; RSS events.</td></tr>'
+
     def _sel(cond: bool) -> str:
         return " selected" if cond else ""
 
@@ -585,10 +643,50 @@ def _render_trading_page() -> str:
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
     <div>
-      <h2 style="margin:0">Real-Data Historical Backtester (Actual 5-Min Exchange Bars)</h2>
+      <h2 style="margin:0">Intraday Sprinter ($1 → $100), WebSocket v2 &amp; Austrian Causal Graph</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">{sp_badge} {ws_badge}</div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" onclick="scanPremarket()" style="background:#006378">Scan Pre-Market Catalysts</button>
+      <button type="button" onclick="refreshCausalGraph()" style="background:#007a76">Refresh Causal Graph</button>
+    </div>
+  </div>
+  <div id="blueprint-msg" class="muted" style="margin-top:8px;font-size:12px"></div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:12px">
+    <div>
+      <h3 style="margin:0 0 6px;font-size:14px">Pre-Market Catalyst Leaderboard (08:00–09:29 ET)</h3>
+      <div style="overflow-x:auto">
+        <table class="tr-table">
+          <thead><tr><th>Ticker</th><th>Price</th><th>Chg%</th><th>VolAcc</th><th>Spread</th><th>Causal</th><th>Catalyst</th></tr></thead>
+          <tbody>{pm_rows}</tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h3 style="margin:0 0 6px;font-size:14px">Austrian Causal Graph (Event X → Demographic Y → Ticker Z)</h3>
+      <div style="overflow-x:auto">
+        <table class="tr-table">
+          <thead><tr><th>Ticker Z</th><th>Bias</th><th>Demographic Group Y</th><th>Mengerian Mechanism</th></tr></thead>
+          <tbody>{cg_rows}</tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+    <div>
+      <h2 style="margin:0">Real-Data Historical Backtester (1-Min &amp; 5-Min Exchange Bars)</h2>
       <p class="muted" style="margin:4px 0 0">Replays your active strategy chronologically on the last 5 trading days of real 5-minute market bars with slippage, stops, compounding &amp; $100 sweep.</p>
     </div>
-    <button type="button" onclick="runBacktest()" style="background:#007a76">Run Real-Data Backtest Now</button>
+    <div style="display:flex;gap:8px;align-items:center">
+      <select id="bt-interval" style="padding:7px 10px;border-radius:6px;background:#091114;color:#fff;border:1px solid #1f3c42">
+        <option value="1m" selected>1-Min Bars (Sprinter / Velocity)</option>
+        <option value="5m">5-Min Bars (Intraday)</option>
+      </select>
+      <button type="button" onclick="runBacktest()" style="background:#007a76">Run Real-Data Backtest Now</button>
+    </div>
   </div>
   <div id="bt-output" class="muted" style="margin-top:10px;font-size:13px">Click <strong>Run Real-Data Backtest Now</strong> to verify empirical win rate, profit factor, drawdown &amp; trades on live exchange history.</div>
 </div>
@@ -801,6 +899,33 @@ def _render_trading_page() -> str:
           <option value="0"{_sel(not bool(rules['respect_settled_cash']))}>Use Full Reported Buying Power</option>
         </select>
       </label>
+      <label>Isolated Single-Day Sprinter Mode ($1 → $100 Sleeve)
+        <select name="sprinter_mode">
+          <option value="1"{_sel(bool(rules.get('sprinter_mode')))}>Enabled — Isolate Intraday Sprinter From Long-Term Holdings</option>
+          <option value="0"{_sel(not bool(rules.get('sprinter_mode')))}>Off — Standard Whole-Account Mode</option>
+        </select>
+      </label>
+      <label>Sprinter Starting Sleeve Capital ($ USD · $1.00 Floor Override)
+        <input name="sprinter_start_usd" value="{float(rules.get('sprinter_start_usd') or 1.0):.2f}">
+      </label>
+      <label>Alpaca WebSocket v2 Live Streaming (Sub-Second Quotes)
+        <select name="use_websocket">
+          <option value="1"{_sel(bool(rules.get('use_websocket', True)))}>Enabled — WebSocket v2 Stream + 3-Tier REST Fallback</option>
+          <option value="0"{_sel(not bool(rules.get('use_websocket', True)))}>REST Polling Only</option>
+        </select>
+      </label>
+      <label>Pre-Market Catalyst Scanner (08:00–09:29 ET Cross-Sector)
+        <select name="premarket_scan_enabled">
+          <option value="1"{_sel(bool(rules.get('premarket_scan_enabled', True)))}>Enabled — Cache Top 20 Pre-Open Movers</option>
+          <option value="0"{_sel(not bool(rules.get('premarket_scan_enabled', True)))}>Off</option>
+        </select>
+      </label>
+      <label>Austrian Causal Graph Engine (Event X → Group Y → Ticker Z)
+        <select name="use_causal_graph">
+          <option value="1"{_sel(bool(rules.get('use_causal_graph', True)))}>Enabled — Tape-Confirmed Bounded Modifier (±25 Conviction)</option>
+          <option value="0"{_sel(not bool(rules.get('use_causal_graph', True)))}>Off</option>
+        </select>
+      </label>
       <label>Alpaca API Key ID
         <input name="alpaca_api_key" type="password" autocomplete="off" placeholder="{html.escape(alpaca_hint)}">
       </label>
@@ -928,12 +1053,40 @@ async function quickAddWatch(symbol, label) {{
   }});
   if (r.ok) location.reload();
 }}
+async function scanPremarket() {{
+  const msg = document.getElementById('blueprint-msg');
+  msg.textContent = 'Scanning cross-sector pre-market catalysts (SEC 8-K, volume acceleration, spreads & Austrian causal bias)…';
+  try {{
+    const r = await fetch('/api/trading/premarket/scan', {{ method: 'POST' }});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || 'Pre-market scan failed');
+    msg.textContent = 'Cached ' + (d.count || 0) + ' pre-market catalyst leaders. Refreshing…';
+    setTimeout(() => location.reload(), 600);
+  }} catch (e) {{
+    msg.textContent = 'Pre-market scan error: ' + e.message;
+  }}
+}}
+async function refreshCausalGraph() {{
+  const msg = document.getElementById('blueprint-msg');
+  msg.textContent = 'Ingesting macro tape, SEC 8-K & RSS news into Austrian Causal Graph (Event X → Group Y → Ticker Z)…';
+  try {{
+    const r = await fetch('/api/trading/causal/refresh', {{ method: 'POST' }});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || 'Causal refresh failed');
+    msg.textContent = 'Mapped ' + (d.events_ingested || 0) + ' causal events & ' + (d.edges_created || 0) + ' company exposures. Refreshing…';
+    setTimeout(() => location.reload(), 600);
+  }} catch (e) {{
+    msg.textContent = 'Causal graph error: ' + e.message;
+  }}
+}}
 async function runBacktest() {{
   const box = document.getElementById('bt-output');
-  box.textContent = 'Fetching real 5-minute historical exchange bars & replaying strategy… (takes ~5 seconds)';
+  const ivEl = document.getElementById('bt-interval');
+  const barIv = ivEl ? ivEl.value : '1m';
+  box.textContent = 'Fetching real ' + barIv + ' historical exchange bars & replaying strategy… (takes ~5 seconds)';
   try {{
     const r = await fetch('/api/trading/backtest', {{
-      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{}})
+      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{bar_interval: barIv}})
     }});
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error(d.error || 'Backtest failed.');
@@ -993,6 +1146,11 @@ async function applyHighVelocityPreset() {{
         time_stop_minutes: '6',
         rotate_enabled: '1',
         use_bracket_orders: '1',
+        sprinter_mode: '1',
+        sprinter_start_usd: '1.00',
+        use_websocket: '1',
+        premarket_scan_enabled: '1',
+        use_causal_graph: '1',
         respect_settled_cash: '1'
       }})
     }});
@@ -1107,14 +1265,56 @@ def trading_backtest_api():
         start_cash = float(data.get("starting_cash") or 100.0)
     except (ValueError, TypeError):
         start_cash = 100.0
+    bar_iv = str(data.get("bar_interval") or "").strip().lower() or None
     conn = trading_store.connect()
     try:
         res = backtester.run_real_data_backtest(
-            conn, symbols=syms, strategy=strat, starting_cash=max(1.0, start_cash)
+            conn, symbols=syms, strategy=strat, starting_cash=max(1.0, start_cash), bar_interval=bar_iv
         )
     finally:
         conn.close()
     return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@bp.route("/api/trading/premarket/scan", methods=["POST"])
+def trading_premarket_scan_api():
+    _sync_trading_env()
+    rules = engine.active_rules()
+    conn = trading_store.connect()
+    try:
+        res = screener.scan_premarket_catalysts(
+            conn,
+            include_penny_stocks=rules["include_penny_stocks"],
+            max_spread_pct=rules["max_spread_pct"],
+            limit=20,
+        )
+    finally:
+        conn.close()
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@bp.route("/api/trading/causal", methods=["GET"])
+def trading_causal_api():
+    _sync_trading_env()
+    conn = trading_store.connect()
+    try:
+        top = trading_store.list_top_causal_biases(conn, limit=25)
+        events = trading_store.list_active_causal_events(conn, limit=25)
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "biases": top, "events": events})
+
+
+@bp.route("/api/trading/causal/refresh", methods=["POST"])
+def trading_causal_refresh_api():
+    _sync_trading_env()
+    conn = trading_store.connect()
+    try:
+        res = intelligence.refresh_causal_graph(conn)
+        top = trading_store.list_top_causal_biases(conn, limit=20)
+    finally:
+        conn.close()
+    return jsonify({"ok": True, **res, "biases": top})
 
 
 @bp.route("/api/trading/intel")
@@ -1239,6 +1439,11 @@ def trading_save_settings_api():
         "TRADING_ROTATE_ENABLED": _safe_bool_str(data.get("rotate_enabled"), True),
         "TRADING_USE_BRACKET_ORDERS": _safe_bool_str(data.get("use_bracket_orders"), True),
         "TRADING_RESPECT_SETTLED_CASH": _safe_bool_str(data.get("respect_settled_cash"), True),
+        "TRADING_SPRINTER_MODE": _safe_bool_str(data.get("sprinter_mode"), False),
+        "TRADING_SPRINTER_START_USD": _safe_float(data.get("sprinter_start_usd"), 1.0, 1.0, 100_000.0),
+        "TRADING_USE_WEBSOCKET": _safe_bool_str(data.get("use_websocket"), True),
+        "TRADING_PREMARKET_SCAN": _safe_bool_str(data.get("premarket_scan_enabled"), True),
+        "TRADING_USE_CAUSAL_GRAPH": _safe_bool_str(data.get("use_causal_graph"), True),
     }
 
     for env_key, field in (("ALPACA_API_KEY", "alpaca_api_key"), ("ALPACA_API_SECRET", "alpaca_api_secret")):

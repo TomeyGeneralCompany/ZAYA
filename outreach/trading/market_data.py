@@ -766,3 +766,354 @@ def evaluate_signal(closes: list[float], *, strategy: str = "momentum_sma") -> d
         "signal": signal,
         "reason": reason,
     }
+
+
+# =====================================================================
+# PHASE 2: ALPACA WEBSOCKET v2 STREAMING (SUB-SECOND QUOTES, TRADES & 1m BARS)
+# =====================================================================
+import base64
+import collections
+import socket
+import ssl
+import struct
+import threading
+import time as _time
+from urllib.parse import urlsplit as _urlsplit
+
+_WS_LOCK = threading.Lock()
+_WS_QUOTES: dict[str, dict[str, Any]] = {}
+_WS_TRADES: dict[str, dict[str, Any]] = {}
+_WS_1M_BARS: dict[str, collections.deque] = {}
+_WS_CLIENT: "AlpacaMarketStream | None" = None
+
+
+def _ws_feed_url() -> str:
+    override = str(os.environ.get("ALPACA_WS_URL") or "").strip()
+    if override.startswith(("wss://", "ws://")):
+        return override
+    feed = str(os.environ.get("ALPACA_DATA_FEED") or "iex").strip().lower()
+    if feed not in ("iex", "sip", "delayed_sip"):
+        feed = "iex"
+    return f"wss://stream.data.alpaca.markets/v2/{feed}"
+
+
+class _SimpleTLSWebSocket:
+    """Zero-dependency RFC 6455 TLS WebSocket client using Python stdlib ssl+socket."""
+
+    def __init__(self, url: str, timeout: float = 15.0) -> None:
+        self.url = url
+        self.timeout = timeout
+        self.sock: ssl.SSLSocket | socket.socket | None = None
+
+    def connect(self) -> None:
+        parsed = _urlsplit(self.url)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        raw = socket.create_connection((host, port), timeout=self.timeout)
+        if parsed.scheme == "wss":
+            ctx = ssl.create_default_context()
+            self.sock = ctx.wrap_socket(raw, server_hostname=host)
+        else:
+            self.sock = raw
+        self.sock.settimeout(self.timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode("ascii"))
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = self.sock.recv(1024)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed prematurely")
+            resp += chunk
+            if len(resp) > 16384:
+                raise ConnectionError("WebSocket handshake header too large")
+        first_line = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        if "101" not in first_line:
+            raise ConnectionError(f"WebSocket handshake rejected: {first_line}")
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self.sock is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("WebSocket stream closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def send_text(self, text: str) -> None:
+        assert self.sock is not None
+        payload = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send_pong(self, payload: bytes = b"") -> None:
+        assert self.sock is not None
+        mask = os.urandom(4)
+        header = bytearray([0x8A, 0x80 | min(125, len(payload))])
+        header.extend(mask)
+        p = payload[:125]
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(p))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv_text(self) -> str | None:
+        h = self._recv_exact(2)
+        opcode = h[0] & 0x0F
+        masked = bool(h[1] & 0x80)
+        length = h[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8))[0]
+        mask = self._recv_exact(4) if masked else b""
+        payload = self._recv_exact(length) if length else b""
+        if masked and payload:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        if opcode == 0x8:  # Close
+            raise ConnectionError("WebSocket server sent close frame")
+        if opcode == 0x9:  # Ping
+            self.send_pong(payload)
+            return None
+        if opcode in (0x1, 0x2):
+            return payload.decode("utf-8", errors="replace")
+        return None
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+
+def ingest_stream_message(msg: dict[str, Any] | list[dict[str, Any]], *, now_ts: float | None = None) -> int:
+    """Process Alpaca WebSocket v2 trade ('t'), quote ('q'), and 1m bar ('b') events."""
+    events = msg if isinstance(msg, list) else [msg]
+    ts = float(now_ts if now_ts is not None else _time.time())
+    processed = 0
+    with _WS_LOCK:
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            t = str(ev.get("T") or "").strip()
+            sym = str(ev.get("S") or "").upper().strip()
+            if not sym:
+                continue
+            if t == "q":
+                bid = float(ev.get("bp") or 0.0)
+                ask = float(ev.get("ap") or 0.0)
+                mid = (bid + ask) / 2.0 if (bid > 0 and ask >= bid) else 0.0
+                spread_pct = round(((ask - bid) / mid) * 100.0, 4) if mid > 0 else 0.0
+                _WS_QUOTES[sym] = {
+                    "bid": bid,
+                    "ask": ask,
+                    "mid": mid,
+                    "spread_pct": spread_pct,
+                    "ts": ts,
+                }
+                processed += 1
+            elif t == "t":
+                px = float(ev.get("p") or 0.0)
+                sz = float(ev.get("s") or 0.0)
+                if px > 0:
+                    _WS_TRADES[sym] = {"price": px, "size": sz, "ts": ts}
+                    processed += 1
+            elif t == "b":
+                bar = {
+                    "o": float(ev.get("o") or 0.0),
+                    "h": float(ev.get("h") or 0.0),
+                    "l": float(ev.get("l") or 0.0),
+                    "c": float(ev.get("c") or 0.0),
+                    "v": float(ev.get("v") or 0.0),
+                    "t": str(ev.get("t") or ""),
+                    "ts": ts,
+                }
+                if bar["c"] > 0:
+                    dq = _WS_1M_BARS.setdefault(sym, collections.deque(maxlen=240))
+                    dq.append(bar)
+                    processed += 1
+    return processed
+
+
+def get_stream_quote(symbol: str, *, max_age_s: float = 15.0) -> dict[str, Any] | None:
+    sym = str(symbol or "").upper().strip()
+    now = _time.time()
+    with _WS_LOCK:
+        q = _WS_QUOTES.get(sym)
+        if q and (now - float(q.get("ts") or 0.0)) <= max_age_s:
+            return dict(q)
+        tr = _WS_TRADES.get(sym)
+        if tr and (now - float(tr.get("ts") or 0.0)) <= max_age_s:
+            px = float(tr["price"])
+            return {"bid": px, "ask": px, "mid": px, "spread_pct": 0.05, "ts": tr["ts"]}
+    return None
+
+
+def get_stream_spread_pct(symbol: str, *, max_age_s: float = 15.0) -> float | None:
+    sym = str(symbol or "").upper().strip()
+    now = _time.time()
+    with _WS_LOCK:
+        q = _WS_QUOTES.get(sym)
+        if q and (now - float(q.get("ts") or 0.0)) <= max_age_s and float(q.get("mid") or 0.0) > 0:
+            return float(q["spread_pct"])
+    return None
+
+
+def get_stream_1m_bars(symbol: str, *, min_bars: int = 1) -> list[dict[str, float]]:
+    sym = str(symbol or "").upper().strip()
+    with _WS_LOCK:
+        dq = _WS_1M_BARS.get(sym)
+        if not dq or len(dq) < min_bars:
+            return []
+        return [{"o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"], "v": b["v"]} for b in dq]
+
+
+class AlpacaMarketStream:
+    """Background Alpaca WebSocket v2 streaming daemon with automatic REST fallback."""
+
+    def __init__(self) -> None:
+        self._symbols: set[str] = set()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.connected = False
+        self.last_message_ts = 0.0
+        self.last_error = ""
+        self._ws: _SimpleTLSWebSocket | None = None
+
+    def start(self, symbols: list[str] | None = None) -> None:
+        with self._lock:
+            if symbols:
+                self._symbols.update(s.upper().strip() for s in symbols if s and s.strip())
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="eg-alpaca-ws", daemon=True)
+            self._thread.start()
+
+    def subscribe(self, symbols: list[str]) -> None:
+        clean = {s.upper().strip() for s in symbols if s and s.strip()}
+        if not clean:
+            return
+        with self._lock:
+            new_syms = clean - self._symbols
+            self._symbols.update(clean)
+            ws = self._ws
+            is_conn = self.connected
+        if is_conn and ws is not None and new_syms:
+            try:
+                import json as _json
+                sub = sorted(new_syms)[:30]
+                ws.send_text(_json.dumps({"action": "subscribe", "trades": sub, "quotes": sub, "bars": sub}))
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._ws is not None:
+            self._ws.close()
+        self.connected = False
+
+    def _run(self) -> None:
+        import json as _json
+        backoff = 2.0
+        while not self._stop.is_set():
+            key = os.environ.get("ALPACA_API_KEY", "").strip()
+            secret = os.environ.get("ALPACA_API_SECRET", "").strip()
+            if not (key and secret):
+                self.connected = False
+                self.last_error = "Alpaca API keys not configured (using REST fallback)"
+                self._stop.wait(15.0)
+                continue
+            ws = _SimpleTLSWebSocket(_ws_feed_url(), timeout=20.0)
+            self._ws = ws
+            try:
+                ws.connect()
+                # Read welcome frame
+                ws.recv_text()
+                ws.send_text(_json.dumps({"action": "auth", "key": key, "secret": secret}))
+                auth_raw = ws.recv_text() or "[]"
+                if "authenticated" not in auth_raw.lower():
+                    raise ConnectionError(f"Alpaca WS auth failed: {auth_raw[:160]}")
+                with self._lock:
+                    syms = sorted(self._symbols)[:30]
+                if syms:
+                    ws.send_text(_json.dumps({"action": "subscribe", "trades": syms, "quotes": syms, "bars": syms}))
+                self.connected = True
+                self.last_error = ""
+                backoff = 2.0
+                while not self._stop.is_set():
+                    try:
+                        frame = ws.recv_text()
+                    except socket.timeout:
+                        continue
+                    if not frame:
+                        continue
+                    try:
+                        data = _json.loads(frame)
+                        if ingest_stream_message(data) > 0:
+                            self.last_message_ts = _time.time()
+                    except ValueError:
+                        continue
+            except Exception as exc:
+                self.connected = False
+                self.last_error = str(exc)[:200]
+            finally:
+                ws.close()
+                self._ws = None
+                self.connected = False
+            self._stop.wait(min(60.0, backoff))
+            backoff = min(60.0, backoff * 2.0)
+
+
+def start_alpaca_stream(symbols: list[str] | None = None) -> AlpacaMarketStream:
+    global _WS_CLIENT
+    with _WS_LOCK:
+        if _WS_CLIENT is None:
+            _WS_CLIENT = AlpacaMarketStream()
+        cli = _WS_CLIENT
+    cli.start(symbols)
+    return cli
+
+
+def subscribe_stream_symbols(symbols: list[str]) -> None:
+    if _WS_CLIENT is not None:
+        _WS_CLIENT.subscribe(symbols)
+
+
+def stream_status() -> dict[str, Any]:
+    cli = _WS_CLIENT
+    with _WS_LOCK:
+        q_count = len(_WS_QUOTES)
+        b_count = sum(1 for dq in _WS_1M_BARS.values() if len(dq) > 0)
+    return {
+        "connected": bool(cli and cli.connected),
+        "feed_url": _ws_feed_url(),
+        "cached_quotes": q_count,
+        "cached_bar_symbols": b_count,
+        "last_message_ts": float(cli.last_message_ts) if cli else 0.0,
+        "last_error": str(cli.last_error) if cli else "Not started (REST active)",
+    }

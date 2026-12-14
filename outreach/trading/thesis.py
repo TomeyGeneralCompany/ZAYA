@@ -51,6 +51,7 @@ def build_trade_thesis(
     vol_stop_mult: float = 1.0,
     perf_feedback: dict[str, Any] | None = None,
     session_bucket: str | None = None,
+    causal_bias: dict[str, Any] | int | None = None,
 ) -> dict[str, Any]:
     """Compute quantitative trade thesis and enforce R:R, expectancy, spread & feedback gates."""
     sym = str(symbol or "").upper().strip()
@@ -65,6 +66,39 @@ def build_trade_thesis(
     conviction = raw_conv if raw_conv > 0 else (68 if not is_short_term else 50)
 
     rvol = max(0.2, float(sig.get("rvol") or 1.0))
+    vol_accel = max(0.2, float(sig.get("vol_accel") or rvol))
+    flow_imb = float(sig.get("flow_imbalance") or 0.0)
+
+    # Phase 3: Austrian Causal Graph bounded conviction modifier (-25..+25 pts)
+    # Strictly requires live tape confirmation (flow_imbalance & vol_accel) before boosting
+    # so the engine never fights active tape liquidity on a stale narrative.
+    causal_score = 0
+    causal_rationale = ""
+    if isinstance(causal_bias, dict):
+        causal_score = max(-100, min(100, int(causal_bias.get("causal_bias_score") or 0)))
+        causal_rationale = str(causal_bias.get("rationale") or "")
+    elif isinstance(causal_bias, (int, float)):
+        causal_score = max(-100, min(100, int(causal_bias)))
+
+    raw_causal_mod = max(-25, min(25, int(round(causal_score * 0.25))))
+    aligned_causal_mod = raw_causal_mod if s == "long" else -raw_causal_mod
+    if is_short_term:
+        tape_confirms = (
+            (flow_imb >= 0.05 and vol_accel >= 1.15)
+            if s == "long"
+            else (flow_imb <= -0.05 and vol_accel >= 1.15)
+        )
+    else:
+        tape_confirms = vol_accel >= 1.05
+
+    causal_tape_confirmed = bool(aligned_causal_mod > 0 and tape_confirms)
+    if aligned_causal_mod > 0:
+        causal_modifier = aligned_causal_mod if tape_confirms else 0
+    else:
+        # Always respect adverse causal headwinds defensively
+        causal_modifier = aligned_causal_mod
+
+    conviction = max(0, min(100, conviction + causal_modifier))
     raw_atr = float(sig.get("atr_pct") or 0.0)
     stop_cap = max(0.6, abs(float(rules.get("stop_loss_pct") or 2.5)) * max(0.8, float(vol_stop_mult or 1.0)))
     tp_cap = max(1.0, abs(float(rules.get("take_profit_pct") or 6.0)))
@@ -130,10 +164,19 @@ def build_trade_thesis(
     )
 
     # Hard quantitative approval gates
+    sprinter_mode = bool(rules.get("sprinter_mode", False))
     max_spread = float(rules.get("max_spread_pct") or 0.60)
-    if px < 5.0 and bool(rules.get("include_penny_stocks", True)):
-        # A $0.01 bid-ask tick on a $1.00 stock is 1.0%; allow up to 1.50% while still deducting full spread from EV.
-        max_spread = max(max_spread, 1.50)
+    sub5_vel_block = False
+    if px < 5.0:
+        if sprinter_mode:
+            # Blueprint 2.1 #2: Fractional $1.00 sprinter orders cannot absorb wide spreads;
+            # cap sub-$5 spreads strictly at <= 0.60% and require vol_accel >= 1.50x (or ultra-tight <= 0.35% NBBO).
+            max_spread = min(max_spread, 0.60)
+            if vol_accel < 1.50 and sp > 0.35:
+                sub5_vel_block = True
+        elif bool(rules.get("include_penny_stocks", True)):
+            # Non-sprinter penny-stock allowance: $0.01 tick on $1.00 is 1.0%; allow up to 1.50% while deducting EV.
+            max_spread = max(max_spread, 1.50)
     min_rr = float(rules.get("min_rr_ratio") or 1.8)
     approved = True
     block_reason = ""
@@ -141,6 +184,12 @@ def build_trade_thesis(
     if sp > max_spread:
         approved = False
         block_reason = f"Spread too wide ({sp:.2f}% > {max_spread:.2f}% max)"
+    elif sub5_vel_block:
+        approved = False
+        block_reason = (
+            f"Sub-$5 sprinter fee/spread buffer: vol_accel {vol_accel:.2f}x < 1.50x "
+            f"with spread {sp:.2f}% > 0.35%"
+        )
     elif bool(fb.get("throttled")):
         approved = False
         block_reason = str(fb.get("throttle_reason") or f"Auto-throttled weak setup bucket ({strat}/{bucket})")
@@ -169,6 +218,8 @@ def build_trade_thesis(
         drivers.append(cat_clean[:70])
     elif sector:
         drivers.append(sector[:32])
+    if causal_modifier != 0:
+        drivers.append(f"Austrian causal {causal_modifier:+d}")
     if fb_trades >= 4 and abs(perf_mult - 1.0) >= 0.05:
         drivers.append(f"edge {perf_mult:.2f}x")
 
@@ -198,6 +249,10 @@ def build_trade_thesis(
         "sector": str(sector or ""),
         "session_bucket": bucket,
         "perf_multiplier": round(perf_mult, 2),
+        "causal_bias_score": causal_score,
+        "causal_modifier": causal_modifier,
+        "causal_tape_confirmed": causal_tape_confirmed,
+        "causal_rationale": causal_rationale,
         "approved": approved,
         "block_reason": block_reason,
         "thesis_text": thesis_text,

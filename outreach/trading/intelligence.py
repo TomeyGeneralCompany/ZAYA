@@ -26,7 +26,11 @@ All network calls use strict timeouts, polite headers, and in-memory TTL caching
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import os
+import sqlite3
 import re
 import threading
 import time
@@ -587,3 +591,578 @@ def gather_ticker_intelligence(
     with _cache_lock:
         _ticker_intel_cache[sym] = (now, result)
     return result
+
+
+# =====================================================================
+# AUSTRIAN CAUSAL GRAPH ENGINE (Event X -> Demographic Group Y -> Company Z)
+# Mengerian Backward Imputation + Becker-Stigler Habit Parameters
+# =====================================================================
+
+_GENERAL_CAUSAL_RSS_URLS: tuple[str, ...] = (
+    "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en",
+    "https://news.google.com/rss/search?q=tariff+OR+FDA+OR+OPEC+OR+recall+OR+subsidy+OR+Fed+when:1d&hl=en-US&gl=US&ceid=US:en",
+)
+
+_AUSTRIAN_CAUSAL_RULES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "energy_supply_shock",
+        "event_type": "geopolitical/supply_shock",
+        "patterns": (
+            r"\b(crude|oil|wti|brent)\s+(surge|spike|jump|soar|rally|shock)\b",
+            r"\b(opec\+?\s+cut|strait\s+of\s+hormuz|refinery\s+outage|pipeline\s+disrupt|fuel\s+supply\s+disrupt|lng\s+shortage|natural\s+gas\s+spike)\b",
+        ),
+        "polarity": 1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Commuters, logistics fleets, rural households",
+        "mechanism": "Higher transport shadow price; Mengerian backward imputation boosts domestic E&P and fleet-efficiency substitutes",
+        "exposures": (
+            ("XOM", 1, 58, "Domestic integrated energy beneficiary of fuel supply shock"),
+            ("OXY", 1, 68, "High-beta domestic E&P producer repriced by crude spike"),
+            ("DVN", 1, 64, "Domestic shale producer benefiting from higher energy shadow price"),
+            ("EQT", 1, 60, "Domestic natural gas producer gaining from fuel disruption"),
+            ("FRO", 1, 66, "Crude tanker rates surge on route/supply disruption"),
+            ("STNG", 1, 62, "Refined product tanker exposure on regional fuel tightness"),
+            ("AAL", -1, -55, "Airline margin compression from jet fuel shadow-price jump"),
+            ("CCL", -1, -48, "Fuel-intensive travel operator squeezed by energy spike"),
+        ),
+    },
+    {
+        "id": "federal_tariff_import_restriction",
+        "event_type": "regulatory/tariff",
+        "patterns": (
+            r"\b(tariff|tariffs|import\s+restriction|import\s+duty|trade\s+war|export\s+ban|customs\s+duty|buy\s+american|onshor)\b",
+        ),
+        "polarity": 1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Price-sensitive retail consumers & domestic industrial buyers",
+        "mechanism": "Imported first-order goods rise in price; backward imputation boosts domestic U.S. substitutes with high domestic revenue share",
+        "exposures": (
+            ("CLF", 1, 72, "Domestic steel producer directly advantaged by import tariffs"),
+            ("NUE", 1, 65, "U.S. mini-mill steel substitute gaining domestic industrial share"),
+            ("STLD", 1, 62, "U.S. domestic steel & recycling beneficiary of import curbs"),
+            ("AA", 1, 58, "Domestic aluminum supply substitute under import duties"),
+            ("MP", 1, 70, "U.S. rare-earth domestic producer boosted by import restrictions"),
+            ("FSLR", 1, 64, "U.S. solar manufacturing substitute insulated from Asian tariffs"),
+            ("INTC", 1, 54, "Domestic U.S. foundry beneficiary of semiconductor trade curbs"),
+            ("BABA", -1, -60, "Cross-border Chinese e-commerce pressured by U.S. tariffs"),
+            ("PDD", -1, -62, "Import-reliant cross-border discount retailer hit by duties"),
+        ),
+    },
+    {
+        "id": "consumer_safety_recall_or_fda_warning",
+        "event_type": "regulatory/safety_recall",
+        "patterns": (
+            r"\b(fda\s+recall|safety\s+recall|nhtsa\s+recall|nhtsa\s+probe|nhtsa\s+investig|warning\s+letter|complete\s+response\s+letter|clinical\s+hold|product\s+recall|contamination\s+recall)\b",
+        ),
+        "polarity": -1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Brand-loyal patients, parents, or vehicle owners",
+        "mechanism": "Sharp trust update (T_ij,t+1 drop) triggers rapid substitution toward closest compliant competitor",
+        "exposures": (
+            ("TM", 1, 45, "Reliability-oriented auto substitute when competitor faces NHTSA recall"),
+            ("JNJ", 1, 40, "Defensive healthcare substitute on competitor safety warning"),
+        ),
+    },
+    {
+        "id": "fda_approval_or_breakthrough",
+        "event_type": "public_health/regulatory",
+        "patterns": (
+            r"\b(fda\s+approv|fda\s+clears|fda\s+grants|breakthrough\s+therapy|fast\s+track\s+designation|phase\s+3\s+(met|positive|success)|glp-1|obesity\s+drug)\b",
+        ),
+        "polarity": 1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Patients, chronic-care households & healthcare payers",
+        "mechanism": "Regulatory clearance unlocks pent-up first-order patient demand; backward imputation reprices issuer & clinical peers",
+        "exposures": (
+            ("LLY", 1, 56, "Leading metabolic/pharma beneficiary of FDA & GLP-1 demand wave"),
+            ("NVO", 1, 52, "Metabolic care leader capturing chronic-care habit shift"),
+            ("VKTX", 1, 64, "High-beta GLP-1 biotech beneficiary with squeeze potential"),
+            ("HIMS", 1, 58, "Direct-to-consumer telehealth cohort benefiting from patient adoption"),
+        ),
+    },
+    {
+        "id": "fiscal_defense_grid_subsidy",
+        "event_type": "fiscal/subsidy",
+        "patterns": (
+            r"\b(defense\s+contract|pentagon\s+award|military\s+aid|drone\s+contract|nuclear\s+power|small\s+modular\s+reactor|smr|data\s+center\s+power|grid\s+moderniz|chips\s+act|defense\s+spending)\b",
+        ),
+        "polarity": 1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Federal procurement agencies, grid utilities & hyperscale operators",
+        "mechanism": "Fiscal subsidy lowers shadow cost of higher-order defense/power capital goods; pulls forward vendor order books",
+        "exposures": (
+            ("PLTR", 1, 64, "Defense & intelligence software prime benefiting from federal spend"),
+            ("AVAV", 1, 68, "Tactical unmanned systems supplier on defense procurement surge"),
+            ("KTOS", 1, 62, "Defense drone/hypersonic contractor boosted by Pentagon awards"),
+            ("CEG", 1, 60, "Nuclear baseload generator repriced by hyperscale power demand"),
+            ("VST", 1, 64, "Merchant power producer benefiting from data-center grid tightness"),
+            ("CCJ", 1, 58, "Uranium fuel higher-order input repriced by nuclear buildout"),
+            ("VRT", 1, 62, "Thermal/power infrastructure supplier for AI data centers"),
+        ),
+    },
+    {
+        "id": "dovish_rates_or_cooling_inflation",
+        "event_type": "macro/monetary",
+        "patterns": (
+            r"\b(rate\s+cut|fed\s+cuts|dovish\s+fed|cpi\s+cool|inflation\s+cool|disinflation|yields?\s+(plunge|tumble|drop\s+sharply))\b",
+        ),
+        "polarity": 1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Homebuyers, rate-sensitive borrowers & growth capital allocators",
+        "mechanism": "Lower time-preference discount rate expands valuation of higher-order capital goods and credit-sensitive cohorts",
+        "exposures": (
+            ("QQQ", 1, 55, "Long-duration tech index boosted by lower discount rate"),
+            ("IWM", 1, 62, "Rate-sensitive small-cap cohort benefits sharply from easing"),
+            ("SOFI", 1, 64, "Consumer lending/fintech demand expands as borrowing shadow price falls"),
+            ("UPST", 1, 68, "High-beta AI credit origination platform sensitive to rate cuts"),
+            ("DHI", 1, 58, "Homebuilder demand rises as mortgage shadow price drops"),
+            ("COIN", 1, 60, "Liquidity-sensitive digital asset venue benefits from easing"),
+        ),
+    },
+    {
+        "id": "hawkish_rates_or_hot_inflation",
+        "event_type": "macro/monetary",
+        "patterns": (
+            r"\b(rate\s+hike|hawkish\s+fed|hot\s+cpi|inflation\s+surge|inflation\s+reacceler|yield\s+spike|treasury\s+yields?\s+soar|stagflation)\b",
+        ),
+        "polarity": -1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Rate-sensitive borrowers, discretionary households & growth equity holders",
+        "mechanism": "Higher discount rate & tighter credit shadow price compress long-duration equities while favoring cash/hedges",
+        "exposures": (
+            ("SQQQ", 1, 60, "Inverse Nasdaq hedge benefits from yield-spike valuation compression"),
+            ("GLD", 1, 50, "Inflation & monetary hedge bid on hot CPI print"),
+            ("QQQ", -1, -55, "Long-duration tech compressed by jump in 10Y discount rate"),
+            ("IWM", -1, -58, "Levered small-cap balance sheets pressured by higher rates"),
+            ("UPST", -1, -64, "Credit origination volume contracts under higher borrowing costs"),
+        ),
+    },
+    {
+        "id": "crypto_or_safe_haven_flight",
+        "event_type": "viral_media/monetary_hedge",
+        "patterns": (
+            r"\b(bitcoin\s+(surge|rally|breakout|record|etf)|crypto\s+(bill|clarity|rally)|stablecoin\s+bill)\b",
+        ),
+        "polarity": 1,
+        "urgency": "intraday",
+        "immediacy": "intraday",
+        "demographic_y": "Retail & institutional digital-asset momentum cohorts",
+        "mechanism": "Monetary-hedge and regulatory clarity shift drives rapid retail/institutional inflow into crypto-beta equities",
+        "exposures": (
+            ("COIN", 1, 70, "Primary U.S. crypto exchange volume surges with BTC momentum"),
+            ("MSTR", 1, 72, "Levered Bitcoin treasury proxy amplified by BTC breakout"),
+            ("MARA", 1, 66, "High-beta Bitcoin miner repriced on crypto rally"),
+            ("CLSK", 1, 64, "Low-cost BTC miner with strong intraday beta"),
+            ("HOOD", 1, 56, "Retail crypto & options flow rises during viral BTC surges"),
+        ),
+    },
+)
+
+_RECALL_COMPETITOR_MAP: dict[str, list[tuple[str, str]]] = {
+    "TSLA": [("F", "Legacy/EV substitute on Tesla recall"), ("GM", "Domestic auto substitute on Tesla recall"), ("RIVN", "EV peer substitute")],
+    "F": [("GM", "Domestic truck/auto substitute on Ford recall"), ("TM", "Reliability auto substitute")],
+    "GM": [("F", "Domestic truck/auto substitute on GM recall"), ("TM", "Reliability auto substitute")],
+    "BA": [("LMT", "Aerospace/defense substitute on Boeing safety setback"), ("RTX", "Aerospace supplier substitute")],
+    "PFE": [("MRK", "Large-cap pharma substitute"), ("LLY", "Healthcare leader substitute")],
+}
+
+_TICKER_TOKEN_RE = re.compile(r"\$([A-Z]{1,5})\b|\(([A-Z]{1,5})\)")
+
+
+def _make_event_key(source: str, headline: str) -> str:
+    norm = re.sub(r"\s+", " ", f"{source}|{headline}".strip().lower())
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:20]
+
+
+def _extract_explicit_tickers(text: str) -> list[str]:
+    found: list[str] = []
+    skip = {"USD", "USA", "SEC", "FDA", "CEO", "CFO", "ETF", "IPO", "GDP", "CPI", "OPEC", "FED", "AI", "EV", "US", "UK"}
+    for m in _TICKER_TOKEN_RE.finditer(text or ""):
+        tok = (m.group(1) or m.group(2) or "").upper().strip()
+        if tok and tok not in skip and tok not in found:
+            found.append(tok)
+    return found[:6]
+
+
+def extract_causal_chain_llm(headline: str, *, timeout: float = 8.0) -> dict[str, Any] | None:
+    """Optional local Qwen (qwen3:4b / configured local LLM) structured JSON entity extractor.
+
+    Strictly restricted to structured JSON extraction (Event X -> Demographic Group Y -> Ticker Z).
+    Returns None cleanly if no local LLM is running or output is not valid JSON.
+    """
+    text = str(headline or "").strip()
+    if not text:
+        return None
+    base_url = (os.getenv("WALT_OLLAMA_URL") or os.getenv("OLLAMA_HOST") or "").strip().rstrip("/")
+    model = (os.getenv("WALT_CAUSAL_LLM_MODEL") or os.getenv("OLLAMA_MODEL") or "qwen3:4b").strip()
+    if not base_url:
+        return None
+
+    prompt = (
+        "You are an Austrian-economics market analyst (Carl Menger backward imputation + "
+        "Becker-Stigler demographic habits). Given this news/filing event, output ONLY valid JSON "
+        "with keys: event_type, demographic_y, mechanism, immediacy ('intraday'|'multi_day'), "
+        "polarity (-1|0|1), exposures (list of up to 4 objects with ticker, direction (-1|1), "
+        "bias_score (-100..100), rationale). No markdown.\nEvent: " + text[:400]
+    )
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            r = client.post(
+                f"{base_url}/api/generate",
+                json={"model": model, "prompt": prompt, "stream": False, "format": "json"},
+            )
+            if r.status_code != 200:
+                return None
+            raw = (r.json() or {}).get("response") or ""
+            data = json.loads(raw)
+            if not isinstance(data, dict) or not isinstance(data.get("exposures"), list):
+                return None
+            return data
+    except Exception:
+        return None
+
+
+def analyze_causal_event(
+    headline: str,
+    *,
+    source: str = "rss",
+    explicit_symbols: list[str] | None = None,
+    polarity_hint: int = 0,
+    use_llm: bool = False,
+) -> dict[str, Any] | None:
+    """Map an observable Event X into Demographic Group Y -> Exposed Company Z edges."""
+    text = str(headline or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    syms = [str(s).upper().strip() for s in (explicit_symbols or []) if str(s).strip()]
+    for tok in _extract_explicit_tickers(text):
+        if tok not in syms:
+            syms.append(tok)
+
+    matched_rule: dict[str, Any] | None = None
+    for rule in _AUSTRIAN_CAUSAL_RULES:
+        for pat in rule["patterns"]:
+            if re.search(pat, low):
+                matched_rule = rule
+                break
+        if matched_rule:
+            break
+
+    llm_data = extract_causal_chain_llm(text) if use_llm else None
+
+    if not matched_rule and not llm_data and not syms:
+        return None
+
+    event_type = (
+        (llm_data or {}).get("event_type")
+        or (matched_rule["event_type"] if matched_rule else "catalyst/company_event")
+    )
+    demographic_y = (
+        (llm_data or {}).get("demographic_y")
+        or (matched_rule["demographic_y"] if matched_rule else "Active market participants & product customers")
+    )
+    mechanism = (
+        (llm_data or {}).get("mechanism")
+        or (matched_rule["mechanism"] if matched_rule else "Direct company catalyst reprices consumer/investor valuation")
+    )
+    immediacy = str((llm_data or {}).get("immediacy") or (matched_rule["immediacy"] if matched_rule else "intraday"))
+    pol = int((llm_data or {}).get("polarity") or (matched_rule["polarity"] if matched_rule else polarity_hint or 0))
+    if pol == 0:
+        h_score, _ = score_headline_text([text])
+        pol = 1 if h_score > 0 else (-1 if h_score < 0 else 0)
+
+    edges: dict[str, dict[str, Any]] = {}
+
+    # 1. Deterministic Austrian causal rules
+    if matched_rule:
+        for ticker_z, direction, bias_score, rationale in matched_rule["exposures"]:
+            edges[ticker_z] = {
+                "ticker_z": ticker_z,
+                "demographic_y": demographic_y,
+                "direction": direction,
+                "exposure_weight": round(abs(bias_score) / 100.0, 2),
+                "causal_bias_score": max(-100, min(100, int(bias_score))),
+                "rationale": rationale,
+            }
+
+    # 2. Explicit tickers mentioned in headline/8-K + recall substitution mapping
+    is_recall = bool(matched_rule and matched_rule["id"] == "consumer_safety_recall_or_fda_warning")
+    for sym in syms:
+        if is_recall:
+            edges[sym] = {
+                "ticker_z": sym,
+                "demographic_y": demographic_y,
+                "direction": -1,
+                "exposure_weight": 0.80,
+                "causal_bias_score": -76,
+                "rationale": f"Direct trust drop from safety/regulatory recall: {text[:120]}",
+            }
+            for comp_sym, comp_reason in _RECALL_COMPETITOR_MAP.get(sym, []):
+                edges[comp_sym] = {
+                    "ticker_z": comp_sym,
+                    "demographic_y": demographic_y,
+                    "direction": 1,
+                    "exposure_weight": 0.65,
+                    "causal_bias_score": 62,
+                    "rationale": comp_reason,
+                }
+        else:
+            direct_dir = 1 if pol >= 0 else -1
+            direct_bias = 68 if direct_dir > 0 else -68
+            if pol == 0:
+                direct_bias = 32
+            edges[sym] = {
+                "ticker_z": sym,
+                "demographic_y": demographic_y,
+                "direction": direct_dir,
+                "exposure_weight": round(abs(direct_bias) / 100.0, 2),
+                "causal_bias_score": direct_bias,
+                "rationale": f"Direct catalyst ({event_type}): {text[:140]}",
+            }
+
+    # 3. Optional local LLM extracted exposures (bounded, merged cleanly)
+    if llm_data:
+        for exp in (llm_data.get("exposures") or [])[:5]:
+            if not isinstance(exp, dict):
+                continue
+            tz = re.sub(r"[^A-Z0-9.-]", "", str(exp.get("ticker") or "").upper())[:8]
+            if not tz or len(tz) > 5:
+                continue
+            bs = max(-100, min(100, int(exp.get("bias_score") or 0)))
+            if bs == 0:
+                continue
+            d = 1 if int(exp.get("direction") or (1 if bs > 0 else -1)) >= 0 else -1
+            if tz not in edges:
+                edges[tz] = {
+                    "ticker_z": tz,
+                    "demographic_y": demographic_y,
+                    "direction": d,
+                    "exposure_weight": round(abs(bs) / 100.0, 2),
+                    "causal_bias_score": bs,
+                    "rationale": str(exp.get("rationale") or mechanism)[:240],
+                }
+
+    if not edges:
+        return None
+
+    return {
+        "event_key": _make_event_key(source, text),
+        "event_type": str(event_type)[:40],
+        "headline": text[:300],
+        "source": str(source)[:80],
+        "polarity": pol,
+        "urgency": "intraday" if immediacy == "intraday" else "swing",
+        "demographic_group": str(demographic_y)[:160],
+        "mechanism": str(mechanism)[:300],
+        "immediacy": immediacy[:40],
+        "edges": list(edges.values()),
+    }
+
+
+def ingest_causal_event(
+    conn: sqlite3.Connection,
+    headline: str,
+    *,
+    source: str = "rss",
+    explicit_symbols: list[str] | None = None,
+    polarity_hint: int = 0,
+    ttl_hours: float = 18.0,
+    use_llm: bool = False,
+) -> dict[str, Any] | None:
+    """Parse Event X -> Group Y -> Company Z and persist into SQLite causal graph."""
+    from trading import store as trading_store
+
+    parsed = analyze_causal_event(
+        headline,
+        source=source,
+        explicit_symbols=explicit_symbols,
+        polarity_hint=polarity_hint,
+        use_llm=use_llm,
+    )
+    if not parsed:
+        return None
+
+    expires_at = (
+        datetime.now(timezone.utc) + timedelta(hours=max(1.0, float(ttl_hours)))
+    ).isoformat(timespec="seconds")
+
+    trading_store.upsert_causal_event(
+        conn,
+        {
+            "event_key": parsed["event_key"],
+            "event_type": parsed["event_type"],
+            "headline": parsed["headline"],
+            "source": parsed["source"],
+            "polarity": parsed["polarity"],
+            "urgency": parsed["urgency"],
+            "demographic_group": parsed["demographic_group"],
+            "mechanism": parsed["mechanism"],
+            "immediacy": parsed["immediacy"],
+            "raw_json": json.dumps(parsed, default=str)[:4000],
+        },
+    )
+    for edge in parsed["edges"]:
+        trading_store.upsert_causal_edge(
+            conn,
+            {
+                **edge,
+                "event_key": parsed["event_key"],
+                "expires_at": expires_at,
+            },
+        )
+    return parsed
+
+
+def _fetch_general_causal_rss(client: httpx.Client, limit: int = 20) -> list[str]:
+    headlines: list[str] = []
+    seen: set[str] = set()
+    for url in _GENERAL_CAUSAL_RSS_URLS:
+        try:
+            r = client.get(url, headers={"User-Agent": _USER_AGENT}, timeout=8.0)
+            if r.status_code != 200:
+                continue
+            root = ET.fromstring(r.text)
+            for item in root.findall(".//item")[:limit]:
+                title = (item.findtext("title") or "").strip()
+                if title and title not in seen:
+                    seen.add(title)
+                    headlines.append(title)
+        except Exception:
+            continue
+    return headlines[:limit]
+
+
+def refresh_causal_graph(
+    conn: sqlite3.Connection,
+    *,
+    macro: dict[str, Any] | None = None,
+    sec_8k: dict[str, dict[str, Any]] | None = None,
+    headlines: list[str] | None = None,
+    use_llm: bool = False,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Ingest live macro moves, SEC Form 8-K filings, and RSS news into the Austrian Causal Graph."""
+    events_ingested = 0
+    edges_created = 0
+
+    macro_data = macro
+    sec_data = sec_8k
+    rss_headlines = list(headlines) if headlines is not None else None
+
+    if macro_data is None or sec_data is None or rss_headlines is None:
+        owns = client is None
+        if owns:
+            client = httpx.Client(timeout=10.0, follow_redirects=True)
+        try:
+            if macro_data is None:
+                macro_data = fetch_macro_regime(client=client)
+            if sec_data is None:
+                sec_data = fetch_recent_sec_8k(client=client, days=2, limit=25)
+            if rss_headlines is None:
+                rss_headlines = _fetch_general_causal_rss(client, limit=20)
+        finally:
+            if owns:
+                client.close()
+
+    # 1. Macro tape triggers (^VIX, CL=F, NG=F, ^TNX, BTC-USD)
+    assets = (macro_data or {}).get("assets") or {}
+    oil_chg = float((assets.get("CL=F") or {}).get("change_pct") or 0.0)
+    gas_chg = float((assets.get("NG=F") or {}).get("change_pct") or 0.0)
+    tnx_chg = float((assets.get("^TNX") or {}).get("change_pct") or 0.0)
+    btc_chg = float((assets.get("BTC-USD") or {}).get("change_pct") or 0.0)
+    vix_lvl = float((assets.get("^VIX") or {}).get("price") or 0.0)
+
+    macro_events: list[tuple[str, int]] = []
+    if oil_chg >= 2.2 or gas_chg >= 3.5:
+        macro_events.append((f"Crude oil surge ({oil_chg:+.1f}%) / natural gas spike ({gas_chg:+.1f}%) energy supply shock", 1))
+    if tnx_chg >= 2.5:
+        macro_events.append((f"10-year Treasury yield spike ({tnx_chg:+.1f}%) hawkish rate pressure", -1))
+    elif tnx_chg <= -2.5:
+        macro_events.append((f"10-year Treasury yields plunge ({tnx_chg:+.1f}%) dovish rate cut tailwind", 1))
+    if btc_chg >= 3.5:
+        macro_events.append((f"Bitcoin surge ({btc_chg:+.1f}%) crypto rally momentum", 1))
+    if vix_lvl >= 24.0:
+        macro_events.append((f"Elevated VIX ({vix_lvl:.1f}) inflation and macro volatility shock", -1))
+
+    for text, pol in macro_events:
+        res = ingest_causal_event(conn, text, source="macro_tape", polarity_hint=pol, ttl_hours=12.0, use_llm=False)
+        if res:
+            events_ingested += 1
+            edges_created += len(res.get("edges") or [])
+
+    # 2. SEC EDGAR Form 8-K filings
+    for sym, entry in (sec_data or {}).items():
+        summary = str((entry or {}).get("summary") or "Form 8-K Material Event")
+        score = int((entry or {}).get("score") or 0)
+        pol = 1 if score > 0 else (-1 if score < 0 else 0)
+        res = ingest_causal_event(
+            conn,
+            f"SEC Form 8-K ({sym}): {summary}",
+            source="sec_8k",
+            explicit_symbols=[sym],
+            polarity_hint=pol,
+            ttl_hours=24.0,
+            use_llm=use_llm,
+        )
+        if res:
+            events_ingested += 1
+            edges_created += len(res.get("edges") or [])
+
+    # 3. RSS news catalysts
+    for title in (rss_headlines or [])[:25]:
+        res = ingest_causal_event(conn, title, source="news_rss", ttl_hours=18.0, use_llm=use_llm)
+        if res:
+            events_ingested += 1
+            edges_created += len(res.get("edges") or [])
+
+    conn.commit()
+    return {
+        "events_ingested": events_ingested,
+        "edges_created": edges_created,
+        "macro_regime": (macro_data or {}).get("regime") or "UNKNOWN",
+    }
+
+
+def get_causal_bias(conn: sqlite3.Connection | None, symbol: str) -> dict[str, Any]:
+    """Return Austrian Causal Graph bias (-100..+100) and bounded thesis modifier (-25..+25)."""
+    sym = str(symbol or "").upper().strip()
+    empty = {
+        "symbol": sym,
+        "causal_bias_score": 0,
+        "bounded_modifier": 0,
+        "demographic_y": "",
+        "rationale": "",
+        "event_count": 0,
+        "events": [],
+    }
+    if conn is None or not sym:
+        return empty
+
+    from trading import store as trading_store
+
+    edges = trading_store.query_causal_edges_for_symbol(conn, sym)
+    if not edges:
+        return empty
+
+    raw_sum = sum(int(e.get("causal_bias_score") or 0) for e in edges)
+    causal_score = max(-100, min(100, raw_sum))
+    # Bounded conviction modifier (+/-25 pts max) per blueprint Phase 3
+    bounded_mod = max(-25, min(25, int(round(causal_score * 0.25))))
+    top = edges[0]
+    return {
+        "symbol": sym,
+        "causal_bias_score": causal_score,
+        "bounded_modifier": bounded_mod,
+        "demographic_y": str(top.get("demographic_y") or ""),
+        "rationale": str(top.get("rationale") or top.get("mechanism") or ""),
+        "event_count": len(edges),
+        "events": edges[:5],
+    }

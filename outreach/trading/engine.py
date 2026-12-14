@@ -118,11 +118,35 @@ def active_rules() -> dict[str, Any]:
         "rotate_enabled": _cfg_bool("TRADING_ROTATE_ENABLED", True),
         "use_bracket_orders": _cfg_bool("TRADING_USE_BRACKET_ORDERS", True),
         "respect_settled_cash": _cfg_bool("TRADING_RESPECT_SETTLED_CASH", True),
+        # Blueprint Phases 1-3: Isolated Sprinter, WebSocket v2, Pre-Market & Austrian Causal Graph
+        "sprinter_mode": _cfg_bool("TRADING_SPRINTER_MODE", False),
+        "sprinter_start_usd": _cfg_float("TRADING_SPRINTER_START_USD", 1.0, 1.0, 100_000.0),
+        "use_websocket": _cfg_bool("TRADING_USE_WEBSOCKET", True),
+        "premarket_scan_enabled": _cfg_bool("TRADING_PREMARKET_SCAN", True),
+        "use_causal_graph": _cfg_bool("TRADING_USE_CAUSAL_GRAPH", True),
     }
 
 
-def compute_order_notional(account: dict[str, Any], rules: dict[str, Any]) -> float:
-    """Calculate next trade dollar size: supports $1 fractional % compounding OR fixed dollar sizing."""
+def _sprinter_sleeve_equity(
+    sprinter_session: dict[str, Any] | None,
+    sprinter_positions: list[dict[str, Any]] | None = None,
+) -> float:
+    """Compute isolated single-day sprinter sleeve equity (starting + realized + active unrealized)."""
+    if not sprinter_session:
+        return 0.0
+    base = float(sprinter_session.get("starting_equity") or 0.0)
+    realized = float(sprinter_session.get("realized_pl") or 0.0)
+    unreal = sum(float(p.get("unrealized_pl") or 0.0) for p in (sprinter_positions or []))
+    return round(max(0.0, base + realized + unreal), 4)
+
+
+def compute_order_notional(
+    account: dict[str, Any],
+    rules: dict[str, Any],
+    *,
+    sprinter_session: dict[str, Any] | None = None,
+) -> float:
+    """Calculate next trade dollar size with Blueprint $1.00 notional floor override & sprinter isolation."""
     cash_pool = float(account.get("cash") or 0.0)
     if (
         rules.get("respect_settled_cash", True)
@@ -134,12 +158,31 @@ def compute_order_notional(account: dict[str, Any], rules: dict[str, Any]) -> fl
     bp = min(avail_cash, float(account.get("buying_power") or avail_cash))
     if bp < 1.0:
         return 0.0
-    if rules["sizing_mode"] == "pct_equity":
-        eq = max(float(account.get("equity") or 0.0), bp)
-        target = max(1.0, eq * (rules["position_size_pct"] / 100.0))
-        notional = min(target, bp, rules["max_order_usd"])
+
+    # Isolate intraday sprinter capital from any long-term portfolio balance
+    if rules.get("sprinter_mode") and sprinter_session is not None:
+        sleeve_cash = max(
+            0.0,
+            float(sprinter_session.get("starting_equity") or 0.0)
+            + float(sprinter_session.get("realized_pl") or 0.0),
+        )
+        bp = min(bp, sleeve_cash)
+        eq = sleeve_cash
     else:
-        notional = min(rules["max_order_usd"], bp)
+        eq = max(float(account.get("equity") or 0.0), bp)
+
+    if bp < 1.0:
+        return 0.0
+
+    if rules["sizing_mode"] == "pct_equity":
+        return broker.clamp_micro_notional(
+            eq,
+            bp,
+            pct_equity=float(rules.get("position_size_pct") or 99.0),
+            min_notional_usd=1.0,
+            max_order_usd=float(rules.get("max_order_usd") or 500.0),
+        )
+    notional = min(float(rules["max_order_usd"]), bp)
     return round(notional, 2) if notional >= 1.0 else 0.0
 
 
@@ -299,8 +342,29 @@ def scan_watchlist(
                             )
                             movers_added += 1
                             injected += 1
+                if rules.get("use_causal_graph"):
+                    try:
+                        intelligence.refresh_causal_graph(
+                            conn, macro=macro_data, sec_8k=sec_by_sym, headlines=[], client=client
+                        )
+                    except Exception:
+                        pass
             except Exception as exc:
                 log.debug("Live macro/SEC intelligence skipped: %s", exc)
+
+        # Inject cached 08:00-09:29 ET pre-market catalyst leaders so 09:30 ET targets live leaders immediately
+        if do_discover and rules.get("premarket_scan_enabled"):
+            try:
+                for pm in trading_store.load_premarket_cache(conn, limit=6):
+                    trading_store.upsert_watchlist_symbol(
+                        conn,
+                        pm["symbol"],
+                        pm.get("label") or f"Pre-Market Catalyst ({pm['symbol']})",
+                        is_mover=True,
+                    )
+                    movers_added += 1
+            except Exception:
+                pass
 
         bench_short, bench_sess = 0.0, 0.0
         cached_spy: tuple[list[dict[str, float]], str] | None = None
@@ -473,6 +537,9 @@ def _record_close_and_feedback(
         exit_reason=exit_reason,
         thesis_text=str(ctx.get("thesis_text") or ""),
     )
+    if rules.get("sprinter_mode"):
+        trading_store.record_sprinter_realized_pl(conn, mode=rules["mode"], delta_usd=pnl_usd)
+        trading_store.unregister_sprinter_symbol(conn, mode=rules["mode"], symbol=sym)
     trading_store.clear_position_peak(conn, sym)
     trading_store.record_order(
         conn,
@@ -573,11 +640,23 @@ def execute_manual_order(conn, symbol: str, side: str, *, notional_usd: float | 
     return {"ok": True, "order": info, "message": f"CLOSED {sym} in {rules['mode'].upper()} mode."}
 
 
-def _should_trigger_target_sweep(account: dict[str, Any], rules: dict[str, Any]) -> bool:
-    """True when account started below daily_target_usd (e.g. $1 -> $100) and equity reached/exceeded target."""
+def _should_trigger_target_sweep(
+    account: dict[str, Any],
+    rules: dict[str, Any],
+    *,
+    sprinter_session: dict[str, Any] | None = None,
+    sprinter_positions: list[dict[str, Any]] | None = None,
+) -> bool:
+    """True when session started below daily_target_usd (e.g. $1 -> $100) and realized+unrealized hit target."""
     target = float(rules.get("daily_target_usd") or 0.0)
     if target <= 0.0:
         return False
+    if rules.get("sprinter_mode") and sprinter_session is not None:
+        day_start = float(sprinter_session.get("starting_equity") or 0.0)
+        if day_start >= target:
+            return False
+        eq = _sprinter_sleeve_equity(sprinter_session, sprinter_positions)
+        return eq >= target
     eq = float(account.get("equity") or 0.0)
     if eq < target:
         return False
@@ -605,6 +684,13 @@ def execute_profit_sweep(
         return {"ok": False, "error": account.get("error") or "Brokerage not connected."}
 
     positions = broker.list_positions(conn, mode=mode)
+    # In isolated sprinter_mode, ONLY flatten active sprinter positions — never touch long-term holdings!
+    if rules.get("sprinter_mode"):
+        sp_sess = trading_store.get_or_create_sprinter_session(
+            conn, mode=mode, starting_equity=rules["sprinter_start_usd"], target_usd=target
+        )
+        sp_syms = set(sp_sess.get("sprinter_symbols") or [])
+        positions = [p for p in positions if p["symbol"] in sp_syms]
     closed: list[str] = []
     for pos in list(positions):
         sym = pos["symbol"]
@@ -651,6 +737,12 @@ def execute_profit_sweep(
         )
 
     autopilot_stopped = False
+    if rules.get("sprinter_mode") and not manual:
+        trading_store.lock_sprinter_session(
+            conn,
+            reason=reason or f"Sprinter target ${target:,.2f} HIT — session locked until next trading day",
+            mode=mode,
+        )
     if action == "flatten_withdraw_stop" and not manual:
         os.environ["TRADING_AUTOPILOT_ENABLED"] = "0"
         autopilot_stopped = True
@@ -736,6 +828,37 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
         if not account.get("connected"):
             return {"ok": True, "ran": True, "error": account.get("error"), "scan": scan_res, "orders": 0, "blocked": 0}
 
+        # Isolated Single-Day Sprinter Session Lock & Sleeve Initialization (Blueprint Phase 1)
+        sprinter_sess: dict[str, Any] | None = None
+        if rules["sprinter_mode"]:
+            locked, lock_reason = trading_store.is_sprinter_locked_today(conn, mode=rules["mode"])
+            if locked:
+                trading_store.record_run(
+                    conn, kind="autopilot", mode=rules["mode"], scanned_count=scan_res["scanned"],
+                    outcome="sprinter_locked", detail=lock_reason[:300],
+                    started_at=started, ended_at=datetime.now().isoformat(timespec="seconds"),
+                )
+                return {
+                    "ok": True, "ran": True, "market_open": True, "sprinter_locked": True,
+                    "lock_reason": lock_reason, "mode": rules["mode"], "strategy": rules["strategy"],
+                    "scan": scan_res, "orders": 0, "blocked": 0, "order_list": [], "blocked_list": [],
+                }
+            acct_eq = float(account.get("equity") or 0.0)
+            start_cap = min(acct_eq, float(rules["sprinter_start_usd"])) if acct_eq > 0 else float(rules["sprinter_start_usd"])
+            sprinter_sess = trading_store.get_or_create_sprinter_session(
+                conn,
+                mode=rules["mode"],
+                starting_equity=max(1.0, start_cap),
+                target_usd=rules["daily_target_usd"],
+            )
+
+        all_positions = broker.list_positions(conn, mode=rules["mode"])
+        if rules["sprinter_mode"] and sprinter_sess is not None:
+            sprinter_syms = set(sprinter_sess.get("sprinter_symbols") or [])
+            positions = [p for p in all_positions if p["symbol"] in sprinter_syms]
+        else:
+            positions = all_positions
+
         if (
             rules["daily_target_usd"] > 0
             and rules["target_action"] in ("flatten_sweep_pause", "flatten_withdraw_stop")
@@ -752,7 +875,9 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                 "orders": 0, "blocked": 0, "order_list": [], "blocked_list": [],
             }
 
-        if _should_trigger_target_sweep(account, rules):
+        if _should_trigger_target_sweep(
+            account, rules, sprinter_session=sprinter_sess, sprinter_positions=positions
+        ):
             sw = execute_profit_sweep(conn)
             sw_orders = list(sw.get("closed_positions") or []) + [f"SWEEP ${sw.get('swept_usd', 0.0):,.2f} -> Vault"]
             trading_store.record_run(
@@ -769,9 +894,22 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     "order_list": sw_orders, "blocked_list": [],
                 }
             account = broker.get_account(conn, mode=rules["mode"])
-
-        positions = broker.list_positions(conn, mode=rules["mode"])
-        wl_map = {w["symbol"]: w for w in trading_store.list_watchlist(conn)}
+            all_positions = broker.list_positions(conn, mode=rules["mode"])
+            if rules["sprinter_mode"] and sprinter_sess is not None:
+                sprinter_sess = trading_store.get_or_create_sprinter_session(conn, mode=rules["mode"])
+                positions = [p for p in all_positions if p["symbol"] in set(sprinter_sess.get("sprinter_symbols") or [])]
+            else:
+                positions = all_positions
+        scan_by_sym = {str(r.get("symbol") or "").upper(): r for r in (scan_res.get("results") or []) if r.get("symbol")}
+        wl_map = {}
+        for w in trading_store.list_watchlist(conn):
+            merged = dict(w)
+            live_s = scan_by_sym.get(w["symbol"])
+            if live_s:
+                merged["flow_imbalance"] = live_s.get("flow_imbalance", 0.0)
+                merged["vol_accel"] = live_s.get("vol_accel", merged.get("rvol", 1.0))
+                merged["eff_ratio"] = live_s.get("eff_ratio", 0.0)
+            wl_map[w["symbol"]] = merged
         orders_placed: list[str] = []
         blocked_notes: list[str] = []
 
@@ -849,13 +987,24 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     )
                     orders_placed.append(f"CLOSE {pos_side.upper()} {sym} ({exit_reason})")
 
-        # Refresh account & positions after exits
+        # Refresh account & positions after exits (keeping sprinter isolation intact)
         account = broker.get_account(conn, mode=rules["mode"])
-        positions = broker.list_positions(conn, mode=rules["mode"])
+        all_positions = broker.list_positions(conn, mode=rules["mode"])
+        if rules["sprinter_mode"] and sprinter_sess is not None:
+            sprinter_sess = trading_store.get_or_create_sprinter_session(conn, mode=rules["mode"])
+            positions = [p for p in all_positions if p["symbol"] in set(sprinter_sess.get("sprinter_symbols") or [])]
+        else:
+            positions = all_positions
         held_syms = {p["symbol"] for p in positions}
 
         # 4. Evaluate NEW HIGH-CONVICTION ENTRIES (Mandatory Thesis Gate + Spread Filter + Capital Rotation + Brackets)
         if near_close:
+            if rules["sprinter_mode"]:
+                trading_store.lock_sprinter_session(
+                    conn,
+                    reason="End-of-Day 15:50 ET sprinter flatten — zero overnight hold",
+                    mode=rules["mode"],
+                )
             blocked_notes.append("Near 4:00 PM ET close — skipping new intraday entries.")
         elif float(account.get("day_pl_pct") or 0.0) <= -abs(rules["daily_loss_limit_pct"]):
             msg = f"CIRCUIT BREAKER: Intraday P&L {account['day_pl_pct']:.2f}% hit -{rules['daily_loss_limit_pct']:.1f}% limit. New entries paused."
@@ -888,11 +1037,13 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     sector=str(item.get("sector") or ""),
                     session_bucket=session_bkt,
                 )
+                causal_bias = intelligence.get_causal_bias(conn, sym) if rules["use_causal_graph"] else None
+                item_live = wl_map.get(sym, item)
                 th = thesis.build_trade_thesis(
                     sym,
                     entry_side,
                     price,
-                    item,
+                    item_live,
                     rules,
                     spread_pct=spread_pct,
                     intel_score=int(item.get("intel_score") or 0),
@@ -901,32 +1052,55 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     vol_stop_mult=vol_mult,
                     perf_feedback=perf_fb,
                     session_bucket=session_bkt,
+                    causal_bias=causal_bias,
                 )
                 if not th["approved"]:
                     blocked_notes.append(f"{sym}: Thesis blocked — {th['block_reason']}")
                     continue
 
-                # Active Capital Rotation: divest weakest stagnant position to fund a much stronger mover
-                notional = compute_order_notional(account, rules)
+                # Active Capital Rotation (Blueprint 2.2 Aggressive Flow-Decay Rotation)
+                notional = compute_order_notional(account, rules, sprinter_session=sprinter_sess)
                 need_slot = (sym not in held_syms and len(positions) >= rules["max_positions"]) or (notional < 1.0)
-                cand_conv = abs(int(item.get("conviction") or 0))
+                cand_conv = abs(int(th.get("conviction") or item.get("conviction") or 0))
+                fast_rot_mode = bool(rules["sprinter_mode"] or rules["strategy"] == "hayek_velocity_1m")
                 if need_slot and rules["rotate_enabled"] and rules["is_short_term"] and cand_conv >= 80 and positions:
                     best_drop: tuple[float, dict[str, Any], float] | None = None
                     for p_open in positions:
                         p_sym = p_open["symbol"]
                         if p_sym == sym:
                             continue
+                        p_side = str(p_open.get("side") or "long").lower()
                         p_plpc = float(p_open.get("unrealized_plpc") or 0.0)
-                        if not (-1.5 <= p_plpc <= 0.6):
-                            continue
                         p_ctx = trading_store.get_position_context(conn, p_sym)
                         p_hold = _hold_minutes(str(p_ctx.get("opened_at") or p_open.get("opened_at") or ""))
-                        if p_hold < 10.0:
-                            continue
                         p_conv = abs(int(p_ctx.get("conviction") or (wl_map.get(p_sym) or {}).get("conviction") or 0))
-                        if cand_conv - p_conv < 25:
-                            continue
-                        score_weak = p_plpc - (p_hold * 0.02)
+                        p_wl = wl_map.get(p_sym) or {}
+                        raw_flow = float(p_wl.get("flow_imbalance") or 0.0)
+                        dir_flow = raw_flow if p_side == "long" else -raw_flow
+                        if fast_rot_mode:
+                            # Lower rotation friction when flow stalls (< +0.05) or approaches time_stop without arming +0.8% trail
+                            flow_decayed = dir_flow < 0.05
+                            near_time_stop = (
+                                rules["time_stop_minutes"] > 0
+                                and p_hold >= max(1.5, rules["time_stop_minutes"] * 0.60)
+                                and p_plpc < 0.8
+                            )
+                            if not (flow_decayed or near_time_stop):
+                                continue
+                            if not (-2.0 <= p_plpc <= 0.78):
+                                continue
+                            if p_hold < 1.0:
+                                continue
+                            if cand_conv - p_conv < 8:
+                                continue
+                        else:
+                            if not (-1.5 <= p_plpc <= 0.6):
+                                continue
+                            if p_hold < 10.0:
+                                continue
+                            if cand_conv - p_conv < 25:
+                                continue
+                        score_weak = p_plpc - (p_hold * 0.04) + (dir_flow * 0.5)
                         if best_drop is None or score_weak < best_drop[0]:
                             best_drop = (score_weak, p_open, p_hold)
                     if best_drop is not None:
@@ -956,9 +1130,14 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                             )
                             orders_placed.append(f"ROTATE OUT {drop_side.upper()} {drop_sym} -> {sym}")
                             account = broker.get_account(conn, mode=rules["mode"])
-                            positions = broker.list_positions(conn, mode=rules["mode"])
+                            all_positions = broker.list_positions(conn, mode=rules["mode"])
+                            if rules["sprinter_mode"] and sprinter_sess is not None:
+                                sprinter_sess = trading_store.get_or_create_sprinter_session(conn, mode=rules["mode"])
+                                positions = [p for p in all_positions if p["symbol"] in set(sprinter_sess.get("sprinter_symbols") or [])]
+                            else:
+                                positions = all_positions
                             held_syms = {p["symbol"] for p in positions}
-                            notional = compute_order_notional(account, rules)
+                            notional = compute_order_notional(account, rules, sprinter_session=sprinter_sess)
 
                 if notional < 1.0:
                     blocked_notes.append(f"{sym}: Available compounding size under $1.00.")
@@ -983,6 +1162,9 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                         use_bracket=rules["use_bracket_orders"],
                     )
                 if ok_e:
+                    if rules["sprinter_mode"]:
+                        trading_store.register_sprinter_symbol(conn, mode=rules["mode"], symbol=sym)
+                        sprinter_sess = trading_store.get_or_create_sprinter_session(conn, mode=rules["mode"])
                     trading_store.update_position_peak(conn, sym, entry_side, info["fill_price"])
                     trading_store.save_position_context(
                         conn,
@@ -1009,7 +1191,11 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                         f"{sig} {sym} ${info['notional_usd']:,.2f} @ ${info['fill_price']:,.2f}{bracket_tag} | {th['thesis_text']}"
                     )
                     account = broker.get_account(conn, mode=rules["mode"])
-                    positions = broker.list_positions(conn, mode=rules["mode"])
+                    all_positions = broker.list_positions(conn, mode=rules["mode"])
+                    if rules["sprinter_mode"] and sprinter_sess is not None:
+                        positions = [p for p in all_positions if p["symbol"] in set(sprinter_sess.get("sprinter_symbols") or [])]
+                    else:
+                        positions = all_positions
                     held_syms = {p["symbol"] for p in positions}
                 else:
                     blocked_notes.append(f"{sym} ({sig}): {info.get('error', 'rejected')}")
@@ -1073,6 +1259,40 @@ def start_fast_trader_thread() -> None:
                     pass
                 rules = active_rules()
                 poll_s = rules["poll_seconds"]
+
+                # Phase 2: Keep Alpaca WebSocket v2 streaming live trades/quotes when configured
+                if rules["enabled"] and rules["use_websocket"] and rules["mode"] in ("paper", "live"):
+                    try:
+                        conn_ws = trading_store.connect()
+                        try:
+                            wl_syms = [w["symbol"] for w in trading_store.list_watchlist(conn_ws, active_only=True)[:25]]
+                        finally:
+                            conn_ws.close()
+                        market_data.start_alpaca_stream(symbols=wl_syms)
+                    except Exception:
+                        pass
+
+                # Phase 2 + 3: Scheduled 08:00-09:29 ET Pre-Market Causal & Catalyst Scanner
+                if rules["enabled"] and rules["premarket_scan_enabled"] and screener.is_premarket_window():
+                    try:
+                        conn_pm = trading_store.connect()
+                        try:
+                            if rules["use_causal_graph"]:
+                                intelligence.refresh_causal_graph(conn_pm)
+                            pm_res = screener.scan_premarket_catalysts(
+                                conn_pm,
+                                include_penny_stocks=rules["include_penny_stocks"],
+                                max_spread_pct=rules["max_spread_pct"],
+                                limit=20,
+                            )
+                            pm_syms = [r["symbol"] for r in (pm_res.get("leaders") or [])[:20]]
+                            if pm_syms and rules["use_websocket"]:
+                                market_data.subscribe_stream_symbols(pm_syms)
+                        finally:
+                            conn_pm.close()
+                    except Exception as exc_pm:
+                        log.debug("Pre-market catalyst scan skipped: %s", exc_pm)
+
                 if rules["enabled"] and broker.is_market_open(rules["mode"]):
                     run_tick()
             except Exception as exc:
@@ -1106,4 +1326,14 @@ def companion_snapshot(conn) -> dict[str, Any]:
         "win_rate_pct": trading_store.performance_summary(conn, mode=rules["mode"]).get("win_rate_pct", 0.0),
         "avg_r": trading_store.performance_summary(conn, mode=rules["mode"]).get("avg_r", 0.0),
         "closed_trades_count": trading_store.performance_summary(conn, mode=rules["mode"]).get("total_trades", 0),
+        "sprinter_mode": rules["sprinter_mode"],
+        "sprinter_session": (
+            trading_store.get_or_create_sprinter_session(
+                conn, mode=rules["mode"], starting_equity=rules["sprinter_start_usd"], target_usd=rules["daily_target_usd"]
+            )
+            if rules["sprinter_mode"] else None
+        ),
+        "ws_stream": market_data.stream_status(),
+        "premarket_leaders": trading_store.load_premarket_cache(conn, limit=10),
+        "causal_top": trading_store.list_top_causal_biases(conn, limit=10),
     }

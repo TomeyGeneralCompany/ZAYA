@@ -274,3 +274,127 @@ def discover_market_movers(
     finally:
         if owns:
             cli.close()
+
+
+# =====================================================================
+# PHASE 2: PRE-MARKET CATALYST SCANNER (08:00-09:29 ET)
+# =====================================================================
+
+def is_premarket_window(dt=None) -> bool:
+    """Return True during the 08:00-09:29 ET pre-market catalyst staging window (Mon-Fri)."""
+    from trading import broker as _broker
+    et_now = _broker.now_eastern()
+    if dt is None:
+        now = et_now
+    elif getattr(dt, "tzinfo", None) is not None and et_now.tzinfo is not None:
+        now = dt.astimezone(et_now.tzinfo)
+    else:
+        now = dt
+    if now.weekday() >= 5:
+        return False
+    mins = now.hour * 60 + now.minute
+    return (8 * 60) <= mins < (9 * 60 + 30)
+
+
+def scan_premarket_catalysts(
+    conn,
+    *,
+    max_results: int = 20,
+    limit: int | None = None,
+    include_penny_stocks: bool = True,
+    max_spread_pct: float = 0.60,
+    client: httpx.Client | None = None,
+    movers_override: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if limit is not None:
+        max_results = int(limit)
+    """Cross-sector 08:00-09:29 ET catalyst scanner caching top 10-20 movers.
+
+    Combines live pre-market movers, Austrian Causal Graph biases, SEC 8-K filings,
+    volume acceleration, spread tightness, and FINRA short-interest days_to_cover.
+    """
+    from trading import broker as _broker, intelligence as _intel, store as _store
+
+    owns = client is None
+    cli = client or httpx.Client(timeout=10.0, follow_redirects=True)
+    try:
+        movers = list(movers_override) if movers_override is not None else discover_market_movers(
+            limit=max(20, max_results),
+            include_leveraged=False,
+            long_only=True,
+            small_cap_focus=True,
+            include_penny_stocks=include_penny_stocks,
+            client=cli,
+        )
+        # Also pull top tickers surfaced by the Austrian Causal Graph (Event X -> Group Y -> Company Z)
+        causal_top = _store.list_top_causal_biases(conn, limit=12)
+        seen_syms = {str(m.get("symbol") or "").upper() for m in movers}
+        for cb in causal_top:
+            csym = str(cb.get("symbol") or "").upper()
+            if csym and csym not in seen_syms:
+                seen_syms.add(csym)
+                movers.append({
+                    "symbol": csym,
+                    "label": f"Causal: {cb.get('demographic_y') or 'Catalyst'}",
+                    "price": 0.0,
+                    "change_pct": 0.0,
+                    "source": "austrian_causal_graph",
+                })
+
+        sec_8k = _intel.fetch_recent_sec_8k(client=cli) if movers_override is None else {}
+        ranked: list[dict[str, Any]] = []
+        for m in movers[:35]:
+            sym = _store.clean_symbol(str(m.get("symbol") or ""))
+            if not sym:
+                continue
+            px = float(m.get("price") or 0.0)
+            chg = float(m.get("change_pct") or 0.0)
+            vol_accel = float(m.get("vol_accel") or (1.0 + max(0.0, abs(chg)) / 4.0))
+            spread = float(m.get("spread_pct") if m.get("spread_pct") is not None else _broker.fetch_live_spread_pct(sym, ref_price=px))
+            dtc = float(m.get("days_to_cover") or 0.0)
+            sec_hit = sec_8k.get(sym)
+            sec_bonus = 18.0 if sec_hit else 0.0
+
+            causal_info = _intel.get_causal_bias(conn, sym) if hasattr(_intel, "get_causal_bias") else {"causal_bias_score": 0, "rationale": ""}
+            causal_bias = int(causal_info.get("causal_bias_score") or 0)
+
+            # Rank formula: catalyst velocity + causal bias + squeeze fuel + spread tightness
+            spread_penalty = max(0.0, (spread - max_spread_pct) * 25.0)
+            rank_score = (
+                max(0.0, chg) * 2.4
+                + max(0.0, vol_accel - 1.0) * 14.0
+                + min(25.0, abs(causal_bias) * 0.30)
+                + min(18.0, dtc * 3.0)
+                + sec_bonus
+                - spread_penalty
+            )
+            notes: list[str] = []
+            if sec_hit:
+                notes.append(f"8-K: {sec_hit.get('summary', '')[:60]}")
+            if causal_bias != 0 and causal_info.get("rationale"):
+                notes.append(f"Causal {causal_bias:+d}: {str(causal_info['rationale'])[:70]}")
+            if dtc >= 3.0:
+                notes.append(f"DTC {dtc:.1f}d")
+            ranked.append({
+                "symbol": sym,
+                "label": str(m.get("label") or sym)[:100],
+                "price": px,
+                "change_pct": round(chg, 2),
+                "vol_accel": round(vol_accel, 2),
+                "spread_pct": round(spread, 3),
+                "days_to_cover": round(dtc, 2),
+                "causal_bias": causal_bias,
+                "catalyst_summary": " · ".join(notes) or f"Pre-market mover ({chg:+.1f}%)",
+                "rank_score": round(rank_score, 2),
+                "source": str(m.get("source") or "premarket"),
+            })
+
+        ranked.sort(key=lambda x: x["rank_score"], reverse=True)
+        top = ranked[:max(1, min(25, int(max_results)))]
+        saved = _store.save_premarket_cache(conn, top)
+        for row in top[:15]:
+            _store.upsert_watchlist_symbol(conn, row["symbol"], row["label"], is_mover=True)
+        return {"ok": True, "cached": saved, "count": saved, "leaders": top}
+    finally:
+        if owns:
+            cli.close()

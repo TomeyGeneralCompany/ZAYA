@@ -187,12 +187,49 @@ def is_shortable_on_alpaca(symbol: str, mode: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def clamp_micro_notional(
+    equity: float,
+    buying_power: float,
+    pct_equity: float = 99.0,
+    *,
+    min_notional_usd: float = 1.0,
+    max_order_usd: float = 500.0,
+) -> float:
+    """Blueprint 2.1 Micro-Capital Notional Floor Override.
+
+    Allows a true $1.00 starting balance to execute instead of failing at $0.99
+    (1.00 * 99% = 0.99 < $1.00 Alpaca minimum notional). Clamps to min_notional_usd
+    whenever equity >= min_notional_usd and buying_power >= min_notional_usd,
+    then applies pct_equity cleanly above $2.00.
+    """
+    eq = max(0.0, float(equity or 0.0))
+    bp = max(0.0, float(buying_power or 0.0))
+    floor_usd = max(1.0, float(min_notional_usd or 1.0))
+    cap_usd = max(floor_usd, float(max_order_usd or 500.0))
+    if bp < floor_usd or max(eq, bp) < floor_usd:
+        return 0.0
+    raw = eq * (max(1.0, min(100.0, float(pct_equity or 99.0))) / 100.0)
+    if eq >= floor_usd and raw < floor_usd:
+        target = floor_usd
+    else:
+        target = max(floor_usd, raw)
+    notional = min(target, bp, cap_usd)
+    return round(notional, 2) if notional >= floor_usd else 0.0
+
+
 def fetch_live_spread_pct(symbol: str, mode: str | None = None, ref_price: float = 0.0) -> float:
-    """Fetch live bid-ask spread % (Alpaca latest quote -> Yahoo quote -> 0.05% sim default)."""
+    """Fetch live bid-ask spread % (Alpaca WebSocket stream -> Alpaca REST quote -> Yahoo quote -> 0.05% sim)."""
     m = mode or active_mode()
     sym = trading_store.clean_symbol(symbol)
     if m == "sim":
         return 0.05
+    try:
+        from trading import market_data as _md
+        ws_sp = _md.get_stream_spread_pct(sym)
+        if ws_sp is not None and ws_sp >= 0.0:
+            return round(float(ws_sp), 3)
+    except Exception:
+        pass
     if alpaca_configured():
         try:
             r = httpx.get(
@@ -242,9 +279,10 @@ def submit_notional_buy(
     """Submit a market LONG entry (supports fractional $1+ OR exchange-native Alpaca bracket orders for >=1 share)."""
     m = mode or active_mode()
     sym = trading_store.clean_symbol(symbol)
+    eff_notional = max(1.0, round(float(notional_usd), 2)) if float(notional_usd) >= 0.99 else round(float(notional_usd), 2)
     if m == "sim":
         try:
-            fill = trading_store.sim_buy(conn, sym, notional_usd, ref_price)
+            fill = trading_store.sim_buy(conn, sym, eff_notional, ref_price)
             return True, {**fill, "status": "filled", "broker_order_id": f"sim-buy-{sym}", "order_class": "sim"}
         except Exception as exc:
             return False, {"error": str(exc)}
