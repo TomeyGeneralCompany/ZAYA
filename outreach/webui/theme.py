@@ -541,7 +541,11 @@ pre.log {
 
 
 def _sidebar_html(active: str) -> str:
-    sidebar_active = active if active in ("dialer", "acquisitions", "trading", "command") else "prospects"
+    sidebar_active = (
+        active
+        if active in ("dialer", "acquisitions", "auctions", "trading", "command", "books", "coder", "meditation")
+        else "prospects"
+    )
     links = [
         ("dashboard", "http://127.0.0.1:8765/#dashboard", "⌂ &nbsp;Dashboard"),
         ("jobs", "http://127.0.0.1:8765/#jobs", "⚒ &nbsp;Jobs"),
@@ -558,8 +562,12 @@ def _sidebar_html(active: str) -> str:
         ("prospects", "/prospects", "◎ &nbsp;Prospects &amp; Outreach"),
         ("dialer", "/dialer", "☎ &nbsp;Power Dialer"),
         ("acquisitions", "/acquisitions", "★ &nbsp;Acquisitions"),
+        ("auctions", "/auctions", "⚖ &nbsp;Property Auctions"),
         ("trading", "/trading", "▲ &nbsp;Stock Trader"),
         ("command", "/command", "⚡ &nbsp;Command Center"),
+        ("books", "/books", "✎ &nbsp;AFK Book Writer"),
+        ("coder", "/coder", "⌨ &nbsp;AFK Coder"),
+        ("meditation", "/meditation", "◌ &nbsp;Meditation"),
         ("reports", "http://127.0.0.1:8765/reports/accountant", "▥ &nbsp;Reports &amp; Tax Export"),
         ("setup", "http://127.0.0.1:8765/setup", "✦ &nbsp;Setup Wizard"),
         ("staff", "http://127.0.0.1:8765/staff", "♙ &nbsp;Staff &amp; Roles"),
@@ -592,8 +600,12 @@ def _subnav_html(active: str) -> str:
         ("discovery", "/", "Lead Discovery"),
         ("dialer", "/dialer", "Power Dialer"),
         ("acquisitions", "/acquisitions", "24/7 Acquisitions"),
+        ("auctions", "/auctions", "Property Auctions"),
         ("trading", "/trading", "Stock Trader"),
         ("command", "/command", "Command Center"),
+        ("books", "/books", "AFK Book Writer"),
+        ("coder", "/coder", "AFK Coder"),
+        ("meditation", "/meditation", "Meditation"),
         ("drafts", "/email-drafts", "Email Drafts"),
         ("outreach", "/outreach", "Campaigns"),
         ("terminal", "/terminal", "Run Log"),

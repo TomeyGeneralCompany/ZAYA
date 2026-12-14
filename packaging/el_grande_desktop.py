@@ -235,6 +235,21 @@ def _serve_outreach(log: logging.Logger) -> None:
         _trading_engine.start_fast_trader_thread()
     except Exception:
         log.exception("Fast trading loop startup skipped")
+    try:
+        from auctions import scanner as _auction_scanner
+        _auction_scanner.start_auction_autopilot_thread()
+    except Exception:
+        log.exception("Property auctions autopilot startup skipped")
+    try:
+        from studio import books as _book_engine
+        _book_engine.start_book_autopilot_thread()
+    except Exception:
+        log.exception("Book writer autopilot startup skipped")
+    try:
+        from studio import coder as _coder_engine
+        _coder_engine.start_coder_autopilot_thread()
+    except Exception:
+        log.exception("Integrated coder autopilot startup skipped")
     outreach_app.app.run(host="127.0.0.1", port=5050, debug=False, use_reloader=False, threaded=True)
 
 
@@ -263,7 +278,7 @@ def _run_control_window(stop_event: threading.Event, log: logging.Logger) -> boo
     except Exception:
         return False
     win.title(f"El Grande v{APP_VERSION} — Tomey General Company")
-    win.geometry("420x410")
+    win.geometry("420x590")
     win.configure(bg="#000000")
     win.resizable(False, False)
 
@@ -313,7 +328,31 @@ def _run_control_window(stop_event: threading.Event, log: logging.Logger) -> boo
         text="Open Command Center",
         command=lambda: webbrowser.open("http://127.0.0.1:5050/command"),
         **btn_style,
-    ).pack(pady=5)
+    ).pack(pady=4)
+    tk.Button(
+        win,
+        text="Open Property Auctions",
+        command=lambda: webbrowser.open("http://127.0.0.1:5050/auctions"),
+        **btn_style,
+    ).pack(pady=4)
+    tk.Button(
+        win,
+        text="Open AFK Book Writer",
+        command=lambda: webbrowser.open("http://127.0.0.1:5050/books"),
+        **btn_style,
+    ).pack(pady=4)
+    tk.Button(
+        win,
+        text="Open AFK Integrated Coder",
+        command=lambda: webbrowser.open("http://127.0.0.1:5050/coder"),
+        **btn_style,
+    ).pack(pady=4)
+    tk.Button(
+        win,
+        text="Open Meditation (Chill Teal)",
+        command=lambda: webbrowser.open("http://127.0.0.1:5050/meditation"),
+        **btn_style,
+    ).pack(pady=4)
 
     def _quit():
         stop_event.set()

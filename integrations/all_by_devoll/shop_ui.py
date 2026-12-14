@@ -399,7 +399,12 @@ def page_shell(content):
 <a href="http://127.0.0.1:5050/prospects">◎ &nbsp;Prospects &amp; Outreach</a>
 <a href="http://127.0.0.1:5050/dialer">☎ &nbsp;Power Dialer</a>
 <a href="http://127.0.0.1:5050/acquisitions">★ &nbsp;Acquisitions</a>
+<a href="http://127.0.0.1:5050/auctions">⚖ &nbsp;Property Auctions</a>
 <a href="http://127.0.0.1:5050/trading">▲ &nbsp;Stock Trader</a>
+<a href="http://127.0.0.1:5050/command">⚡ &nbsp;Command Center</a>
+<a href="http://127.0.0.1:5050/books">✎ &nbsp;AFK Book Writer</a>
+<a href="http://127.0.0.1:5050/coder">⌨ &nbsp;AFK Coder</a>
+<a href="http://127.0.0.1:5050/meditation">◌ &nbsp;Meditation</a>
 <a href="/reports/accountant">▥ &nbsp;Reports &amp; Tax Export</a>
 <a href="/setup">✦ &nbsp;Setup Wizard</a>
 <a href="/staff">♙ &nbsp;Staff &amp; Roles</a>

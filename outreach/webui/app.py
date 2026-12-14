@@ -30,6 +30,10 @@ from webui.command_ui import bp as command_bp                           # noqa: 
 from webui.dialer import bp as dialer_bp                                # noqa: E402
 from webui.outreach_api import bp as outreach_api_bp                    # noqa: E402
 from webui.prospects import bp as prospects_bp                          # noqa: E402
+from webui.meditation_ui import bp as meditation_bp                     # noqa: E402
+from webui.auctions_ui import bp as auctions_bp                         # noqa: E402
+from webui.books_ui import bp as books_bp                               # noqa: E402
+from webui.coder_ui import bp as coder_bp                               # noqa: E402
 from webui.theme import EL_GRANDE_CSS                                   # noqa: E402
 from webui.cloud_buddy import CLOUD_BUDDY_JS, inject_cloud_buddy        # noqa: E402
 
@@ -40,6 +44,10 @@ app.register_blueprint(dialer_bp)
 app.register_blueprint(acquisitions_bp)
 app.register_blueprint(trading_bp)
 app.register_blueprint(command_bp)
+app.register_blueprint(auctions_bp)
+app.register_blueprint(books_bp)
+app.register_blueprint(coder_bp)
+app.register_blueprint(meditation_bp)
 
 _run = {
     "proc": None,
@@ -610,6 +618,21 @@ if __name__ == "__main__":
     try:
         from trading import engine as _trading_engine
         _trading_engine.start_fast_trader_thread()
+    except Exception:
+        pass
+    try:
+        from auctions import scanner as _auction_scanner
+        _auction_scanner.start_auction_autopilot_thread()
+    except Exception:
+        pass
+    try:
+        from studio import books as _book_engine
+        _book_engine.start_book_autopilot_thread()
+    except Exception:
+        pass
+    try:
+        from studio import coder as _coder_engine
+        _coder_engine.start_coder_autopilot_thread()
     except Exception:
         pass
     port = int(os.environ.get("PORT", "5050"))
