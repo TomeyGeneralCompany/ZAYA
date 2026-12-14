@@ -1,9 +1,10 @@
 """Personal El Grande Meditation Sanctuary ("Pure Chill Teal" + ambient music).
 
-Click into /meditation for a distraction-free El Grande chill teal screen with
-built-in offline Web Audio API ambient music (5 generative soundscapes) plus
-optional local music tracks dropped into ~/.local/share/el-grande/meditation_music/
-or chosen directly from disk.
+Click into /meditation for a distraction-free El Grande chill teal screen with:
+- Goal Focus (YouTube: Sith Meditation — UJ4e4XVQQcY starting at 2:36, looped)
+- 5 built-in 100% offline Web Audio API ambient soundscapes
+- Optional local music tracks dropped into ~/.local/share/el-grande/meditation_music/
+  or chosen directly from disk.
 """
 from __future__ import annotations
 
@@ -16,6 +17,9 @@ from flask import Blueprint, Response, jsonify, send_file
 bp = Blueprint("meditation_ui", __name__)
 
 _AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".flac", ".webm", ".aac"})
+GOAL_FOCUS_YT_ID = "UJ4e4XVQQcY"
+GOAL_FOCUS_YT_START = 156
+GOAL_FOCUS_YT_URL = f"https://www.youtube.com/watch?v={GOAL_FOCUS_YT_ID}&t={GOAL_FOCUS_YT_START}s"
 
 
 def meditation_music_dir() -> Path:
@@ -112,6 +116,17 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     .teal-canvas, .breath-orb {{ animation: none !important; }}
   }}
 
+  /* Hidden audio-only YouTube player host so screen stays pure chill teal */
+  #ytAudioHost {{
+    position: fixed;
+    left: -9999px;
+    top: -9999px;
+    width: 200px;
+    height: 120px;
+    opacity: 0;
+    pointer-events: none;
+  }}
+
   .top-nav {{
     position: fixed;
     top: 18px;
@@ -139,7 +154,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   .top-nav a:hover, .top-nav button:hover {{
     background: rgba(0, 48, 46, 0.48);
   }}
-  .top-actions {{ display: flex; gap: 8px; align-items: center; }}
+  .top-actions {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }}
 
   .center-stage {{
     position: fixed;
@@ -215,9 +230,10 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   .timer-readout {{
     margin-top: 6px;
     font-size: 13px;
-    opacity: 0.72;
-    letter-spacing: 0.08em;
+    opacity: 0.78;
+    letter-spacing: 0.06em;
     min-height: 18px;
+    text-align: center;
     transition: opacity 0.5s ease;
   }}
 
@@ -227,7 +243,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     left: 50%;
     transform: translateX(-50%);
     z-index: 20;
-    width: min(760px, calc(100vw - 32px));
+    width: min(820px, calc(100vw - 32px));
     background: rgba(0, 68, 66, 0.34);
     border: 1px solid rgba(255, 255, 255, 0.28);
     border-radius: 20px;
@@ -235,7 +251,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     backdrop-filter: blur(14px);
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 11px;
     transition: opacity 0.6s ease, transform 0.6s ease;
   }}
   .dock-row {{
@@ -291,12 +307,16 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   .local-hint {{
     text-align: center;
     font-size: 11px;
-    opacity: 0.72;
+    opacity: 0.78;
   }}
   .local-hint code {{
     background: rgba(0, 0, 0, 0.22);
     padding: 2px 6px;
     border-radius: 4px;
+  }}
+  .local-hint a {{
+    color: #ffffff;
+    text-decoration: underline;
   }}
 
   /* Pure Teal Mode: literally just chill teal + music */
@@ -332,6 +352,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
 </head>
 <body>
   <div class="teal-canvas" id="tealCanvas" title="Click to toggle controls in Pure Teal mode"></div>
+  <div id="ytAudioHost" aria-hidden="true"><div id="ytPlayerMount"></div></div>
 
   <div class="top-nav">
     <a href="/command">← Back to El Grande</a>
@@ -353,7 +374,8 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
 
   <div class="dock" id="controlDock">
     <div class="dock-row" id="soundscapeRow">
-      <button type="button" class="sound-pill active" data-mode="lake">Lake Michigan Dawn</button>
+      <button type="button" class="sound-pill active" data-mode="yt_goal">★ Goal Focus (Sith Meditation)</button>
+      <button type="button" class="sound-pill" data-mode="lake">Lake Michigan Dawn</button>
       <button type="button" class="sound-pill" data-mode="teal">Deep Teal Drift</button>
       <button type="button" class="sound-pill" data-mode="rain">Pine &amp; Rain</button>
       <button type="button" class="sound-pill" data-mode="theta">Theta Focus (6 Hz)</button>
@@ -365,7 +387,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     <div class="dock-row">
       <label class="ctrl-group">
         Volume
-        <input type="range" id="volSlider" min="0" max="100" value="58">
+        <input type="range" id="volSlider" min="0" max="100" value="65">
       </label>
       <label class="ctrl-group">
         Breath
@@ -388,7 +410,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     </div>
 
     <div class="local-hint">
-      Space: play/pause · F: pure teal · Drop custom .mp3/.wav files in <code>{folder_label}</code>
+      Space: play/pause · F: pure teal · Goal Focus source: <a href="{GOAL_FOCUS_YT_URL}" target="_blank" rel="noopener">YouTube ({GOAL_FOCUS_YT_ID} @ 2:36)</a> · Custom files: <code>{folder_label}</code>
     </div>
   </div>
 
@@ -400,10 +422,13 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
 (function () {{
   "use strict";
 
+  var YT_VIDEO_ID = "{GOAL_FOCUS_YT_ID}";
+  var YT_START_SECONDS = {GOAL_FOCUS_YT_START};
+
   var ctx = null;
   var masterGain = null;
   var playing = false;
-  var activeMode = "lake";
+  var activeMode = "yt_goal";
   var customTrackUrl = null;
   var customTrackName = "";
   var synthNodes = [];
@@ -411,6 +436,11 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   var breathTimer = null;
   var sleepEndMs = 0;
   var sleepInterval = null;
+
+  var ytPlayer = null;
+  var ytReady = false;
+  var ytApiRequested = false;
+  var ytPendingPlay = false;
 
   var btnPlay = document.getElementById("btnPlay");
   var breathWrap = document.getElementById("breathWrap");
@@ -427,6 +457,105 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   var localFileInput = document.getElementById("localFileInput");
   var localTracksRow = document.getElementById("localTracksRow");
 
+  function currentVolPct() {{
+    return Math.max(0, Math.min(100, Number(volSlider.value || 65)));
+  }}
+
+  function ensureYouTubePlayer() {{
+    if (ytReady && ytPlayer) return;
+    if (!ytApiRequested) {{
+      ytApiRequested = true;
+      window.onYouTubeIframeAPIReady = function () {{
+        ytPlayer = new window.YT.Player("ytPlayerMount", {{
+          height: "120",
+          width: "200",
+          videoId: YT_VIDEO_ID,
+          playerVars: {{
+            autoplay: 0,
+            controls: 0,
+            loop: 1,
+            playlist: YT_VIDEO_ID,
+            start: YT_START_SECONDS,
+            playsinline: 1,
+            rel: 0
+          }},
+          events: {{
+            onReady: function () {{
+              ytReady = true;
+              try {{ ytPlayer.setVolume(currentVolPct()); }} catch (_) {{}}
+              if (ytPendingPlay && playing && activeMode === "yt_goal" && !customTrackUrl) {{
+                ytPendingPlay = false;
+                playYouTubeGoalFocus();
+              }}
+            }},
+            onStateChange: function (ev) {{
+              if (ev && ev.data === 0 && playing && activeMode === "yt_goal") {{
+                // Ended -> loop seamlessly from start marker
+                try {{
+                  ytPlayer.seekTo(YT_START_SECONDS, true);
+                  ytPlayer.playVideo();
+                }} catch (_) {{}}
+              }}
+            }},
+            onError: function () {{
+              if (playing && activeMode === "yt_goal") {{
+                timerReadout.textContent = "YouTube unavailable offline — switching to Deep Teal Drift";
+                activeMode = "teal";
+                startSoundscape("teal");
+              }}
+            }}
+          }}
+        }});
+      }};
+      var tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.onerror = function () {{
+        if (playing && activeMode === "yt_goal") {{
+          timerReadout.textContent = "Offline — switched to Deep Teal Drift";
+          activeMode = "teal";
+          startSoundscape("teal");
+        }}
+      }};
+      document.head.appendChild(tag);
+    }}
+  }}
+
+  function playYouTubeGoalFocus() {{
+    ensureYouTubePlayer();
+    if (!ytReady || !ytPlayer) {{
+      ytPendingPlay = true;
+      timerReadout.textContent = "Loading Goal Focus audio…";
+      setTimeout(function () {{
+        if (ytPendingPlay && playing && activeMode === "yt_goal" && !ytReady) {{
+          ytPendingPlay = false;
+          timerReadout.textContent = "YouTube offline/blocked — switched to Deep Teal Drift";
+          activeMode = "teal";
+          startSoundscape("teal");
+        }}
+      }}, 7000);
+      return;
+    }}
+    try {{
+      ytPlayer.setVolume(currentVolPct());
+      var cur = 0;
+      try {{ cur = ytPlayer.getCurrentTime() || 0; }} catch (_) {{ cur = 0; }}
+      if (cur < 1) {{
+        ytPlayer.seekTo(YT_START_SECONDS, true);
+      }}
+      ytPlayer.playVideo();
+      if (!sleepEndMs) {{
+        timerReadout.textContent = "Playing: Sith Meditation (Goal Focus)";
+      }}
+    }} catch (_) {{}}
+  }}
+
+  function stopYouTube() {{
+    ytPendingPlay = false;
+    if (ytReady && ytPlayer && typeof ytPlayer.pauseVideo === "function") {{
+      try {{ ytPlayer.pauseVideo(); }} catch (_) {{}}
+    }}
+  }}
+
   function ensureAudio() {{
     if (!ctx) {{
       var AC = window.AudioContext || window.webkitAudioContext;
@@ -441,7 +570,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   }}
 
   function targetVolume() {{
-    return Math.max(0.0, Math.min(1.0, Number(volSlider.value || 58) / 100.0)) * 0.55;
+    return (currentVolPct() / 100.0) * 0.55;
   }}
 
   function stopSynth() {{
@@ -543,11 +672,18 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
 
   function startSoundscape(mode) {{
     stopSynth();
+    stopYouTube();
     localAudio.pause();
+
     if (customTrackUrl) {{
       localAudio.src = customTrackUrl;
-      localAudio.volume = Math.max(0.0, Math.min(1.0, Number(volSlider.value || 58) / 100.0));
+      localAudio.volume = currentVolPct() / 100.0;
       localAudio.play().catch(function () {{}});
+      return;
+    }}
+
+    if (mode === "yt_goal") {{
+      playYouTubeGoalFocus();
       return;
     }}
 
@@ -558,7 +694,6 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     masterGain.gain.linearRampToValueAtTime(targetVolume(), now + 1.8);
 
     if (mode === "lake") {{
-      // Warm Dmaj9 pad + gentle Lake Michigan surf swell + pentatonic chimes
       [146.83, 220.0, 277.18, 329.63, 369.99].forEach(function (f, i) {{
         addPadVoice(f, i % 2 === 0 ? "sine" : "triangle", 0.095 - i * 0.012, 0.055 + i * 0.013);
       }});
@@ -592,7 +727,6 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
       synthTimers.push(chimeId);
       setTimeout(function () {{ if (playing) playChime(587.33, 5.0, 0.05); }}, 700);
     }} else if (mode === "teal") {{
-      // Ultra-calm 432 Hz / 528 Hz warm overtone sanctuary drone
       [108.0, 162.0, 216.0, 324.0, 432.0].forEach(function (f, i) {{
         addPadVoice(f, "sine", 0.11 - i * 0.016, 0.04 + i * 0.011);
       }});
@@ -603,7 +737,6 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
       }}, 6200);
       synthTimers.push(dropId);
     }} else if (mode === "rain") {{
-      // Soft steady rainfall + mellow low Rhodes fifths
       var rain = ctx.createBufferSource();
       rain.buffer = createNoiseBuffer(5, "pink");
       rain.loop = true;
@@ -634,7 +767,6 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
       }}, 7000);
       synthTimers.push(chordId);
     }} else if (mode === "theta") {{
-      // Gentle stereo 6 Hz Theta binaural carrier (200 Hz L / 206 Hz R) + warm pad
       var merger = ctx.createChannelMerger(2);
       var oscL = ctx.createOscillator();
       var oscR = ctx.createOscillator();
@@ -659,7 +791,6 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
         addPadVoice(f, "sine", 0.065 - i * 0.012, 0.035 + i * 0.01);
       }});
     }} else if (mode === "bowls") {{
-      // Resonant Tibetan singing bowls with gentle drone floor
       [128.0, 192.0].forEach(function (f) {{ addPadVoice(f, "sine", 0.06, 0.03); }});
       var bowlFreqs = [256.0, 288.0, 320.0, 384.0, 426.7, 512.0];
       var hitBowl = function () {{
@@ -715,7 +846,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     var mins = Number(sleepTimerSel.value || 0);
     if (!playing || mins <= 0) {{
       sleepEndMs = 0;
-      timerReadout.textContent = "";
+      if (activeMode !== "yt_goal") timerReadout.textContent = "";
       return;
     }}
     sleepEndMs = Date.now() + mins * 60000;
@@ -724,8 +855,13 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
       var m = Math.floor(rem / 60000);
       var s = Math.floor((rem % 60000) / 1000);
       timerReadout.textContent = m + ":" + (s < 10 ? "0" : "") + s + " remaining";
-      if (rem <= 15000 && ctx && masterGain && !customTrackUrl) {{
-        masterGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 3.0);
+      if (rem <= 15000) {{
+        var frac = Math.max(0, rem / 15000);
+        if (activeMode === "yt_goal" && ytReady && ytPlayer) {{
+          try {{ ytPlayer.setVolume(Math.round(currentVolPct() * frac)); }} catch (_) {{}}
+        }} else if (ctx && masterGain && !customTrackUrl) {{
+          masterGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 3.0);
+        }}
       }}
       if (rem <= 0) {{
         stopPlayback();
@@ -747,6 +883,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
     btnPlay.textContent = "▶";
     if (breathTimer) {{ clearTimeout(breathTimer); breathTimer = null; }}
     if (sleepInterval) {{ clearInterval(sleepInterval); sleepInterval = null; }}
+    stopYouTube();
     localAudio.pause();
     if (ctx && masterGain) {{
       var now = ctx.currentTime;
@@ -793,9 +930,12 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
   }});
 
   volSlider.addEventListener("input", function () {{
-    var v = Number(volSlider.value || 58) / 100.0;
-    localAudio.volume = v;
-    if (ctx && masterGain && playing && !customTrackUrl) {{
+    var pct = currentVolPct();
+    localAudio.volume = pct / 100.0;
+    if (ytReady && ytPlayer && typeof ytPlayer.setVolume === "function") {{
+      try {{ ytPlayer.setVolume(pct); }} catch (_) {{}}
+    }}
+    if (ctx && masterGain && playing && !customTrackUrl && activeMode !== "yt_goal") {{
       masterGain.gain.setTargetAtTime(targetVolume(), ctx.currentTime, 0.1);
     }}
   }});
@@ -814,7 +954,7 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
       customTrackName = "";
       document.querySelectorAll(".sound-pill").forEach(function (b) {{ b.classList.remove("active"); }});
       btn.classList.add("active");
-      activeMode = btn.getAttribute("data-mode") || "lake";
+      activeMode = btn.getAttribute("data-mode") || "yt_goal";
       if (playing) {{
         startSoundscape(activeMode);
         startBreathing();
@@ -847,6 +987,9 @@ def render_meditation_html(music_dir: Path | None = None) -> str:
       setPureTeal(!document.body.classList.contains("pure-teal"));
     }}
   }});
+
+  // Pre-warm YouTube IFrame API quietly so tapping Play starts Goal Focus instantly
+  ensureYouTubePlayer();
 
   // Load any custom local tracks from ~/.local/share/el-grande/meditation_music/
   fetch("/api/meditation/tracks")

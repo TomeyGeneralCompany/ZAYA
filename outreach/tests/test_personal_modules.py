@@ -15,7 +15,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "outreach"))
 
 from auctions import scanner as auction_scanner, store as auction_store  # noqa: E402
-from auctions.underwriter import underwrite_auction_lot  # noqa: E402
+from auctions.michigan import ALL_MICHIGAN_COUNTIES, MICHIGAN_COUNTIES_MANISTEE_FIRST, PRIMARY_COUNTY, normalize_county  # noqa: E402
+from auctions.underwriter import classify_interest, underwrite_auction_lot  # noqa: E402
 from studio import books as book_engine, coder as coder_engine, llm_bridge  # noqa: E402
 from webui import theme  # noqa: E402
 
@@ -41,6 +42,9 @@ class MeditationSanctuaryTests(unittest.TestCase):
             "#00beb6",
             "#00a9a2",
             "Pure Teal Mode",
+            "UJ4e4XVQQcY",
+            "GOAL_FOCUS_YT_START = 156",
+            "Goal Focus (Sith Meditation)",
             "Lake Michigan Dawn",
             "Deep Teal Drift",
             "AudioContext",
@@ -261,6 +265,70 @@ class LlmBridgeJsonParsingTests(unittest.TestCase):
     def test_extract_json_handles_fences_and_surrounding_prose(self):
         raw = 'Sure! Here is the plan:\n```json\n{"plan": "ship it", "files": []}\n```\nHope that helps.'
         self.assertEqual(llm_bridge.extract_json_object(raw)["plan"], "ship it")
+
+
+
+class Michigan83CountiesAndDollarInterestTests(unittest.TestCase):
+    def test_all_83_michigan_counties_with_manistee_primary(self):
+        self.assertEqual(len(ALL_MICHIGAN_COUNTIES), 83)
+        self.assertEqual(len(set(ALL_MICHIGAN_COUNTIES)), 83)
+        self.assertEqual(MICHIGAN_COUNTIES_MANISTEE_FIRST[0], PRIMARY_COUNTY)
+        self.assertEqual(PRIMARY_COUNTY, "Manistee")
+        self.assertEqual(normalize_county("st clair county"), "St. Clair")
+        self.assertEqual(normalize_county("Marquette County"), "Marquette")
+
+    def test_dollar_dilapidated_ghost_lot_vs_crowded_filter(self):
+        self.assertEqual(classify_interest(bid_count=0, watcher_count=0), "ghost")
+        self.assertEqual(classify_interest(bid_count=1, watcher_count=4), "low")
+        self.assertEqual(classify_interest(bid_count=9, watcher_count=40), "crowded")
+
+        steal = underwrite_auction_lot(
+            opening_bid=1.0,
+            current_bid=1.0,
+            auction_type="dollar_reoffer",
+            property_type="dilapidated_fixer",
+            county="Manistee",
+            bid_count=0,
+            watcher_count=0,
+            title="Dilapidated 2bd Fixer on 0.3ac — $1 No Minimum",
+        )
+        self.assertTrue(steal["is_dollar_auction"])
+        self.assertEqual(steal["interest_level"], "ghost")
+        self.assertEqual(steal["verdict"], "$1 / NO-MIN STEAL · ZERO INTEREST")
+        self.assertGreaterEqual(steal["deal_score"], 85)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = pathlib.Path(td) / "mi83.db"
+            with auction_store.connect(db) as conn:
+                auction_store.upsert_lot(conn, {
+                    "lot_key": "test:ghost-dollar-marquette",
+                    "title": "Marquette $1 No-Minimum Dilapidated Cabin (0 bids)",
+                    "county": "Marquette",
+                    "opening_bid": 1.0,
+                    "current_bid": 1.0,
+                    "bid_count": 0,
+                    "watcher_count": 0,
+                    "auction_type": "dollar_reoffer",
+                    "property_type": "dilapidated_fixer",
+                })
+                auction_store.upsert_lot(conn, {
+                    "lot_key": "test:crowded-oakland",
+                    "title": "Oakland County Bidding War House",
+                    "county": "Oakland",
+                    "opening_bid": 45000.0,
+                    "current_bid": 62000.0,
+                    "bid_count": 14,
+                    "watcher_count": 55,
+                    "auction_type": "bank_auction",
+                    "property_type": "single_family",
+                })
+                ghost_dollar = auction_store.list_lots(conn, county="Marquette", interest="ghost", dollar_only=True)
+                self.assertEqual(len(ghost_dollar), 1)
+                self.assertEqual(ghost_dollar[0]["county"], "Marquette")
+                self.assertEqual(ghost_dollar[0]["interest_level"], "ghost")
+
+                crowded_excluded = auction_store.list_lots(conn, interest="ghost_or_low")
+                self.assertFalse(any(l["lot_key"] == "test:crowded-oakland" for l in crowded_excluded))
 
 
 if __name__ == "__main__":
